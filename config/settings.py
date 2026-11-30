@@ -205,6 +205,18 @@ STT_HOTWORDS: tuple[str, ...] = tuple(
 #   "en" / "pl" — force every suggestion into that language regardless of the question.
 # Must be SWITCHABLE AT SESSION START (user requirement) — the dashboard exposes it too.
 SUGGESTION_LANGUAGE: str = _ENV.get("SUGGESTION_LANGUAGE", "match")  # "match" | "en" | "pl"
+# #2057 (seen on a recorded call): in "match" mode the STT tag alone decided the answer language, and
+# the tag is the WHOLE-segment vote with a Polish fallback below STT_LANGUAGE_MIN_PROB. An English
+# question after a short Polish lead-in voted en p=0.53 -> tagged pl -> a Polish suggestion, and a
+# segment where the candidate's Polish remark and the interviewer's English request were merged
+# voted pl p=0.63 -> the same. The decoded TEXT was English both times. So the text gets a second
+# vote: a deterministic count of function words that exist in only one of the two languages (plus
+# Polish-diacritic words). It overrides the tag only when it is DECISIVE — at least
+# SUGGESTION_LANGUAGE_TEXT_MIN_VOTES votes for the other language and at least
+# SUGGESTION_LANGUAGE_TEXT_RATIO times the tag language's votes. A pinned "en"/"pl" is untouched.
+SUGGESTION_LANGUAGE_TEXT_VOTE: bool = _ENV.get("SUGGESTION_LANGUAGE_TEXT_VOTE", "1") not in ("0", "false", "False")
+SUGGESTION_LANGUAGE_TEXT_MIN_VOTES: int = int(_ENV.get("SUGGESTION_LANGUAGE_TEXT_MIN_VOTES", "3"))
+SUGGESTION_LANGUAGE_TEXT_RATIO: float = float(_ENV.get("SUGGESTION_LANGUAGE_TEXT_RATIO", "2.0"))
 
 # --- Audio capture (D17) ---
 # Whisper expects 16 kHz mono float32; keep capture at that rate to avoid resampling.
@@ -425,6 +437,43 @@ SUGGESTION_HISTORY_LINES: int = int(_ENV.get("SUGGESTION_HISTORY_LINES", "4"))
 # suggestion during the interview") and, on complete ones, appends to live_suggestions_<stamp>.jsonl.
 # Bounds memory on a long call; 0 disables the history panel entirely.
 SUGGESTION_HISTORY_MAX: int = int(_ENV.get("SUGGESTION_HISTORY_MAX", "50"))
+# #2058 ("suggestions repeat across questions", seen on a recorded call) — the repeat guard. The ambient
+# loop keeps the last SUGGESTION_REPEAT_WINDOW shown suggestions of THIS call (0 = guard off).
+# After a call it scores the new suggestion against them — content-token Jaccard of the whole text
+# and of the POINT line, the larger wins (`reasoning.suggestion_similarity`, deterministic) — and at
+# >= SUGGESTION_REPEAT_THRESHOLD treats it as a near-duplicate:
+#   "regenerate" (default) — one retry told which earlier suggestion it repeated; the first draft
+#                is ended as `replaced`; a retry that still repeats is shown flagged `repeat`.
+#   "flag"     — no retry; shown flagged `repeat` with the similarity in the note.
+#   "off"      — no post-check (the hint still applies while the window is > 0).
+# SUGGESTION_REPEAT_HINT lists the remembered POINT lines in the user turn as "already said" before
+# every call. MEASURED OFF by default: on a recorded-call replay (3 runs per arm, 14b) it made answers MORE
+# alike, not less — mean best similarity 0.092/0.106/0.104 -> 0.185/0.185/0.150, and POINT lines at
+# >= 0.5 similarity to an earlier one 0/0/0 -> 2/2/1 (verbatim). Showing a model its earlier lines
+# primes it to reuse them. Kept as a knob for a different model/bundle.
+SUGGESTION_REPEAT_WINDOW: int = int(_ENV.get("SUGGESTION_REPEAT_WINDOW", "5"))
+SUGGESTION_REPEAT_THRESHOLD: float = float(_ENV.get("SUGGESTION_REPEAT_THRESHOLD", "0.5"))
+SUGGESTION_REPEAT_ACTION: str = _ENV.get("SUGGESTION_REPEAT_ACTION", "regenerate")  # regenerate | flag | off
+SUGGESTION_REPEAT_HINT: bool = _ENV.get("SUGGESTION_REPEAT_HINT", "0") not in ("0", "false", "False")
+# Re-ask exemption: a remembered suggestion whose QUESTION has content-token Jaccard >= this with
+# the new question is skipped by the check (and the hint) — the interviewer asked the same thing
+# again, so the same answer is right. Recorded-call replay: the English re-ask of an earlier question scored
+# 0.17 against it (the most alike interviewer-question pair on the call; the next 0.12) and was
+# wrongly replaced + flagged; on 27 older transcripts 1.2% of nearby question pairs reach 0.15.
+# 0 = no exemption.
+SUGGESTION_REPEAT_REASK_SIMILARITY: float = float(_ENV.get("SUGGESTION_REPEAT_REASK_SIMILARITY", "0.15"))
+# #1292 (F8, one-CV-item fixation) — deterministic post-check of each finished suggestion's EVIDENCE
+# line (`reasoning.check_evidence`). The EVIDENCE is mapped to the resume/answer-bank item it cites;
+# when that item shares no topic word with the anchor below, the line is SHOWN as "none" and the end
+# note says so. Display-side only: the model's text, the repeat guard and the prompt are untouched.
+#   "question" — the QUESTION must name something the item shows; the POINT may vouch only for an
+#             open invitation ("tell me about a project"). A fixated POINT is bent toward the model's
+#             favourite item, so it cannot vouch for it.
+#   "reuse"   — the POINT may also vouch on an item's FIRST citation this call; a re-citation needs
+#             the question.
+#   "topic"   — the POINT-or-question overlap for every citation.
+#   "off"     — no check (the suggestion is shown exactly as written).
+SUGGESTION_EVIDENCE_CHECK: str = _ENV.get("SUGGESTION_EVIDENCE_CHECK", "question")  # question|reuse|topic|off
 # Whose turns the copilot answers (G9/P4, #326). The monitor channel carries ONLY the
 # interviewer ("them") and the mic ONLY the candidate ("you") — on headphones there is no
 # acoustic bleed, so live_transcribe tags each line by its dominant channel. "them" (the
@@ -454,6 +503,16 @@ GENERATE_MAX_TOKENS: int = int(_ENV.get("GENERATE_MAX_TOKENS", "6144"))
 # for a ~220-token live suggestion): a whole-bank JSON generation on the local 14b measured 30 s
 # for ~1.5k output tokens and would time out at the live default (measured 2026-09-17, #651 E2E).
 GENERATE_TIMEOUT_SECONDS: float = float(_ENV.get("GENERATE_TIMEOUT_SECONDS", "480"))
+# Honesty-boundary DRAFTS (D22 amendment 2026-11-28, #1271). With a CV, Generate may draft {claim, truth}
+# rows from the user's own CV + the JD into a SIDECAR (`<session>/honesty_drafts.json`) — never into
+# bundle.json; only rows the user accepts/edits are written there. One extra call (same timeout as
+# generation); a deterministic guard drops any draft whose `cv_evidence` is not a verbatim CV span and
+# keeps at most HONESTY_DRAFT_MAX_ROWS. HONESTY_DRAFT_ENABLED=0 skips the MODEL drafting in the hub's
+# Generate job; the deterministic duration-clash rule (scripts/honesty_rules.py, #2069) still runs.
+HONESTY_DRAFT_ENABLED: bool = _ENV.get("HONESTY_DRAFT_ENABLED", "1") not in ("0", "false", "False")
+HONESTY_DRAFT_MAX_ROWS: int = int(_ENV.get("HONESTY_DRAFT_MAX_ROWS", "8"))
+# ~8 rows x ~90 tokens of JSON; 2048 leaves room for a verbose model without truncating mid-object.
+HONESTY_DRAFT_MAX_TOKENS: int = int(_ENV.get("HONESTY_DRAFT_MAX_TOKENS", "2048"))
 
 # --- Mock-interview scoring (D30 — scripts/training.py) ---
 # The offline practice track's ENGINE grades a spoken answer against its question's rubric with

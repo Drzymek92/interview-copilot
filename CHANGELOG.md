@@ -7,6 +7,40 @@ for public readers; the *why* behind each design choice lives in
 The project is a personal / portfolio build, not a versioned release product, so this is grouped by
 capability milestone rather than by semantic version.
 
+## 2026-11-30 — Honesty drafts, language follows the question, repeat guard, evidence check
+
+- **Generate drafts honesty-boundary rows; you confirm each one (D22 amended)** — from your own CV +
+  the JD, Generate drafts `{claim, truth}` rows wherever the JD asks for more than the CV backs, each
+  citing the CV span it rests on. A code guard drops any draft whose citation is not verbatim in the
+  CV and caps the count (`HONESTY_DRAFT_MAX_ROWS`). Drafts wait in a `honesty_drafts.json` sidecar;
+  only rows you **accept or edit** — in the Generate view's panel (`/api/honesty/<session>`) or with
+  `generate_context.py --review-honesty`, one row at a time, no accept-all — are written into the
+  bundle. `load_bundle` never reads the sidecar. See [`docs/SESSION_BUNDLE.md`](docs/SESSION_BUNDLE.md).
+- **Deterministic duration-clash drafts** — `scripts/honesty_rules.py` (no model) flags a CV whose
+  own "N years" outruns the years its dated entries span, and drafts that row (`source: "rule"`)
+  into the same sidecar and the same confirm-only review. Generated bundles now carry `generated_at`,
+  the date the check reads against.
+- **Honesty rows + the generic rule together** — a bundle with rows now also gets the generic
+  don't-overclaim rule, scoped to every topic the rows do not list, plus two lines: prefer the more
+  conservative dated fact when your own documents disagree, and never accept a question's false
+  premise. A bundle with no rows renders byte-identical to before.
+- **The answer language follows the question text** — the STT language tag is a whole-segment vote,
+  so an English question after a short Polish lead-in could get a Polish answer. A deterministic
+  function-word vote on the question text now overrides the tag when it is decisive
+  (`SUGGESTION_LANGUAGE_TEXT_*`); a pinned `en`/`pl` never moves.
+- **Repeat guard** — each new suggestion is compared with the last few shown in the call
+  (content-token Jaccard of the whole text and of the POINT line); a near-duplicate is regenerated
+  once, then flagged (`SUGGESTION_REPEAT_*`). An interviewer re-asking the same question is exempt.
+  The optional "already said" hint stays off by default — measured, it made answers more alike.
+- **Evidence check** — each finished suggestion's EVIDENCE line is mapped to the CV /
+  answer-bank item it cites; when that item shares no topic word with the question it is shown as
+  `EVIDENCE: none` with a note (`SUGGESTION_EVIDENCE_CHECK`, default `question`). The model's text
+  and the prompt are unchanged. Known limit: matching is lexical and does not cross languages.
+- **Replay tooling** — `scripts/replay_call.py` replays one of your own two-sided recordings through
+  the real recorder and suggestion loop and prints metrics only (language per question, near-duplicate
+  rate, evidence concentration); `live_transcribe.py --from-wav REMOTE --from-wav-mic MIC` feeds two
+  mono files as a live two-channel call. See [`scripts/replay_call.md`](scripts/replay_call.md).
+
 ## 2026-11-23 — Windows field-test fixes
 
 - **Recorder stop no longer crashes or orphans capture on Windows** — stopping a call or a practice

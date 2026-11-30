@@ -119,7 +119,15 @@ promise something false — the one failure mode this panel exists to avoid.
   (the 30 s cap merges Q&A exchanges and can mis-tag) rather than papering over it.
 - **Suggestions** — D23-gated only. A dropped question shows as a counter, never as a non-answer.
   A finished suggestion is badged **stale** after `SUGGESTION_STALE_LINES` new lines; a *streaming*
-  one never is, because it is answering the current question by definition.
+  one never is, because it is answering the current question by definition. **#2058:** the repeat
+  guard (`reasoning.md` §3d) adds two end statuses — `replaced` (a near-duplicate draft, archived to
+  history while its retry streams under a new id) and `repeat` (shown, flagged). `SuggestionLog`
+  writes `complete` and `repeat`, never `replaced`. The badge language is the RESOLVED one (#2057).
+  **#1292:** an `end` event may carry `text` — the EVIDENCE post-check (`reasoning.md` §3e) showing an
+  off-topic citation as `EVIDENCE: none`. `DashboardState.suggestion_end(..., text=)` replaces the streamed
+  text, the full-suggestion message makes both pages re-render it, and `SuggestionLog` writes the shown
+  text. The note says why (`EVIDENCE shown as none — …`). Until that end event the stream shows the
+  model's own line.
 - **Counters** — `dropped` is the D23 gate and **only** the gate. A `SUGGESTION_COOLDOWN_SECONDS`
   skip is counted and worded separately ("held by cooldown"); folding it in made the ungated panel
   report "2 dropped" with the gate switched off.

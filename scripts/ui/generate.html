@@ -8,7 +8,8 @@
 <link rel="stylesheet" href="/static/app.css">
 <!-- D35 Generate view — D29/D30 JD → context bundle. The model writes only the interview side; the
      user's own CV (pasted or PDF, read locally — D37) is copied in verbatim as the resume. The answer bank
-     and honesty boundary are NEVER generated (D22) — they stay flagged placeholders. -->
+     is NEVER generated (D22). Honesty rows may be DRAFTED from the CV + JD (D22 amendment, #1271) into a
+     sidecar; only rows the user accepts/edits in the panel below are written to the bundle. -->
 </head>
 <body>
 <header class="topbar">
@@ -53,7 +54,7 @@
       </section>
       <section class="card" aria-labelledby="c2">
         <h3 id="c2"><span class="step-no">3</span> Your CV <span class="faint" style="font-weight:400;font-size:13px">(recommended)</span></h3>
-        <p class="knob-help" style="margin:2px 0 8px">Copied into the bundle word for word as your resume — never rewritten. Suggestions then draw on your real experience, and practice and review grading check your answers against it. Your STAR stories and honesty boundary are still yours to add later.</p>
+        <p class="knob-help" style="margin:2px 0 8px">Copied into the bundle word for word as your resume — never rewritten. Suggestions then draw on your real experience, and practice and review grading check your answers against it. With a CV, the model also drafts honesty-boundary rows (where the job asks for more than your CV shows) for you to accept, edit or reject — none is used until you confirm it. Your STAR stories are still yours to add later.</p>
         <label class="field"><span class="visually-hidden">CV text</span>
           <textarea id="cv" rows="8" placeholder="Paste your CV, or load it from a PDF / .txt / .md file below."></textarea>
         </label>
@@ -141,6 +142,7 @@ async function submit(overwrite) {
     setMsg(el("msg"), r.data.error || "could not start", "error");
     return;
   }
+  watch.withCv = !!body.cv_text.trim();
   watch(r.data.job);
 }
 
@@ -153,7 +155,7 @@ function watch(job) {
   el("go").disabled = true;
   if (stopPoll) stopPoll();
   stopPoll = pollJob(job.id, (j) => {
-    if (j.status === "running") { jb.set("Writing the plan, company brief and practice questions for “" + j.label + "” — about a minute on the local model…", j.elapsed); return; }
+    if (j.status === "running") { jb.set("Writing the plan, company brief and practice questions for “" + j.label + "”" + (watch.withCv ? ", then drafting honesty rows from your CV for you to check" : "") + " — about a minute on the local model…", j.elapsed); return; }
     el("go").disabled = false;
     out.textContent = "";
     if (j.status === "error") { out.appendChild(h("div", { class: "card" }, h("p", { class: "msg error", text: "Generation failed: " + j.error }))); return; }
@@ -179,6 +181,112 @@ function showResult(res, elapsed) {
     h("div", { class: "actions" },
       h("a", { class: "btn primary", href: "/train?session=" + encodeURIComponent(res.session), text: "Practise with it" }),
       h("a", { class: "btn", href: "/call?session=" + encodeURIComponent(res.session), text: "Use it for a call" }))));
+  // D22 amendment (#1271): drafts exist only when a CV was given — no CV, no panel.
+  if (res.honesty && res.honesty.error) {
+    out.appendChild(h("div", { class: "card" }, h("p", { class: "warn-text", style: "margin:0;font-size:13.5px",
+      text: "⚠ Couldn't draft honesty rows from your CV: " + res.honesty.error + ". The bundle itself is fine — without rows the copilot still applies a generic don't-overclaim rule." })));
+  } else if (res.honesty) {
+    if (res.honesty.llm_error) {
+      out.appendChild(h("div", { class: "card" }, h("p", { class: "warn-text", style: "margin:0;font-size:13.5px",
+        text: "⚠ The model couldn't draft honesty rows (" + res.honesty.llm_error + "). The rows below come only from the date check on your CV." })));
+    }
+    const box = h("div", { id: "honesty" });
+    out.appendChild(box);
+    renderHonesty(box, res.session);
+  }
+}
+
+/* ---------------- honesty-boundary drafts: accept / edit / reject (D22, #1271) ---------------- */
+// The model drafted these from YOUR CV + the job description; nothing is in the bundle until you
+// confirm it here. Every draft-derived string is painted via textContent.
+const STATUS_LABEL = { pending: "not decided", accepted: "accepted", edited: "edited", rejected: "rejected" };
+const STATUS_BADGE = { pending: "", accepted: "ok", edited: "accent", rejected: "bad" };
+
+async function renderHonesty(box, session) {
+  box.textContent = "";
+  const r = await api("/api/honesty/" + encodeURIComponent(session));
+  if (!r.ok) { box.appendChild(h("div", { class: "card" }, h("p", { class: "msg error", text: r.data.error || "could not load the drafts" }))); return; }
+  const data = r.data, drafts = data.drafts || [];
+  const dropped = Object.values(data.dropped || {}).reduce((a, b) => a + b, 0);
+  const rows = drafts.map((d) => honestyRow(d));
+  const msg = h("span", { class: "msg", role: "status" });
+  const write = h("button", { type: "button", class: "btn primary", id: "honesty-write", text: "Write confirmed rows to the bundle" });
+  const updateBtn = () => { write.disabled = !rows.some((row) => row.choice()); };
+  rows.forEach((row) => row.onChange(updateBtn));
+  updateBtn();
+  write.addEventListener("click", async () => {
+    const decisions = rows.map((row) => row.decision()).filter(Boolean);
+    if (!decisions.length) return;
+    write.disabled = true;
+    setMsg(msg, "writing…");
+    const w = await api("/api/honesty/" + encodeURIComponent(session), { method: "POST", body: { decisions } });
+    if (!w.ok) { setMsg(msg, w.data.error || "could not write the rows", "error"); updateBtn(); return; }
+    const pending = (w.data.counts && w.data.counts.pending) || 0;
+    renderHonesty(box, session).then(() => setMsg(el("honesty-msg"),
+      "✓ " + w.data.written + " confirmed row" + (w.data.written === 1 ? "" : "s") + " written — the bundle now has "
+      + w.data.honesty_rows + " honesty row" + (w.data.honesty_rows === 1 ? "" : "s")
+      + (pending ? " · " + pending + " still undecided (not written)" : ""), "ok"));
+  });
+  msg.id = "honesty-msg";
+  box.appendChild(h("div", { class: "card setup", "aria-labelledby": "hb-title" },
+    h("div", {},
+      h("h3", { id: "hb-title" }, "Honesty boundary — drafts for you to check"),
+      h("p", { class: "knob-help", style: "margin:4px 0 0", text: "Drafted from your CV and the job description: places where the job asks for more than your CV shows. Each row tells the copilot never to suggest the claim and to use the true version instead. Nothing is in the bundle until you accept or edit a row and write it; rejected and undecided rows are never used." }),
+      h("div", { class: "dim", style: "font-size:13px;margin-top:6px", text: drafts.length + " draft" + (drafts.length === 1 ? "" : "s")
+        + (dropped ? " · " + dropped + " dropped because their CV quote was not found in your CV" : "")
+        + (data.honesty_rows != null ? " · the bundle has " + data.honesty_rows + " honesty row" + (data.honesty_rows === 1 ? "" : "s") + " now" : "") })),
+    drafts.length ? rows.map((row) => row.node) : h("p", { class: "dim", style: "margin:0", text: "No drafts survived the check — add rows by hand in bundle.json if you need them." }),
+    drafts.length ? h("div", { class: "actions" }, write, msg) : msg));
+}
+
+function honestyRow(d) {
+  const name = "hb-" + d.id;
+  const claim = h("textarea", { rows: "2", readonly: true, "aria-label": "Claim to avoid" });
+  const truth = h("textarea", { rows: "2", readonly: true, "aria-label": "What is true" });
+  claim.value = d.status === "edited" ? d.edited_claim : d.claim;
+  truth.value = d.status === "edited" ? d.edited_truth : d.truth;
+  const badge = h("span", { class: "badge " + (STATUS_BADGE[d.status] || ""), text: STATUS_LABEL[d.status] || d.status });
+  const radios = {};
+  const listeners = [];
+  const choiceRow = h("div", { role: "radiogroup", "aria-label": "Decision for this row", style: "display:flex;gap:16px;flex-wrap:wrap" },
+    ...[["accept", "Accept"], ["edit", "Edit"], ["reject", "Reject"]].map(([value, label]) => {
+      const input = h("input", { type: "radio", name, value });
+      radios[value] = input;
+      input.addEventListener("change", () => {
+        const editing = value === "edit";
+        claim.readOnly = !editing; truth.readOnly = !editing;
+        if (editing) claim.focus();
+        listeners.forEach((fn) => fn());
+      });
+      return h("label", { style: "cursor:pointer;display:inline-flex;gap:6px;align-items:center" }, input, label);
+    }));
+  const initial = { accepted: "accept", edited: "edit", rejected: "reject" }[d.status];
+  if (initial) { radios[initial].checked = true; if (initial === "edit") { claim.readOnly = false; truth.readOnly = false; } }
+  const evidence = d.cv_evidence === "none in CV" ? "Your CV says nothing about this." : "From your CV: “" + d.cv_evidence + "”";
+  // #2069: a rule draft comes from the date check on your CV, not the model — same accept/edit/reject.
+  const isRule = d.source === "rule";
+  const source = h("span", { class: "dim", style: "font-size:12px",
+    text: isRule ? "found by the date check on your CV" : "drafted by the model" });
+  const claimedIn = isRule && d.rule_detail && d.rule_detail.claim_sentence
+    ? h("div", { class: "knob-help", text: "Your CV also says: “" + d.rule_detail.claim_sentence + "”" }) : null;
+  const node = h("div", { class: "honesty-row", dataset: { id: d.id, status: d.status, source: isRule ? "rule" : "llm" }, style: "border-top:1px solid var(--line);padding-top:12px;display:grid;gap:8px" },
+    h("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, h("b", { text: "Row " + d.id.replace(/^h/, "") }), badge, source),
+    h("label", { class: "field" }, "Never claim", claim),
+    h("label", { class: "field" }, "What's true — say this instead", truth),
+    h("div", { class: "knob-help", text: evidence }),
+    claimedIn,
+    choiceRow);
+  const choice = () => Object.keys(radios).find((k) => radios[k].checked) || "";
+  return {
+    node, choice,
+    onChange: (fn) => { listeners.push(fn); claim.addEventListener("input", fn); truth.addEventListener("input", fn); },
+    decision: () => {
+      const c = choice();
+      if (!c) return null;
+      if (c === "edit") return { id: d.id, action: "edit", claim: claim.value, truth: truth.value };
+      return { id: d.id, action: c };
+    },
+  };
 }
 
 (async () => {

@@ -45,6 +45,7 @@ marked as a placeholder is **reported on every load** so a stub is never mistake
 | `plan` | array of plan steps | no | The interview plan (see below). |
 | `honesty_boundary` | array of claim/truth rows | no | **v2. The highest-consequence block** (see below). |
 | `candidate.grammatical_gender` | `"feminine"`/`"masculine"` | no | Pins first-person forms in suggestions (see below). Unset → the model guesses per suggestion. |
+| `generated_at` | `YYYY-MM-DD` | no | Written by `generate_context.py` (UTC date). The CV date check reads "N years" against it (else `created_at` / `created`, else today). |
 
 ### Sections (`job_description`, `company_brief`, `resume`)
 Each is one of:
@@ -102,6 +103,52 @@ with X", and answer a question touching one with the true version.
 > recoverable, a claim that collapses under one follow-up is not. **The boundary only protects
 > claims that are *listed*** (D22): for any topic where you must not round up, add a row, or the
 > model may helpfully overstate it.
+
+A bundle **with** rows also gets the generic don't-overclaim rule, scoped to every topic the rows do
+not list (a listed row wins). A bundle with **no** rows gets the generic rule alone, unchanged.
+
+#### Drafted rows — the `honesty_drafts.json` sidecar (you confirm every row)
+Writing these rows is the hard part, so Generate can **draft** them from your own CV + the JD
+(`generate_context.py --draft-honesty`, or the Generate view whenever a CV is given). Drafts never go
+into `bundle.json` directly — they land in a sidecar next to it:
+
+```
+scripts/inputs/sessions/<session_id>/honesty_drafts.json
+```
+
+```json
+{
+  "schema": 1,
+  "session_id": "<session_id>",
+  "generated_at": "2026-11-30T09:15:00+00:00",
+  "model": "interview-copilot:14b",
+  "rows_language": "en",
+  "reference_date": "2026-11-30",
+  "dropped": {"malformed": 0, "evidence_not_in_cv": 1, "duplicate": 0, "over_cap": 0},
+  "rule_drafts": 1,
+  "drafts": [
+    {"id": "h1", "claim": "...", "truth": "...", "cv_evidence": "<a verbatim CV span, or \"none in CV\">",
+     "status": "pending", "source": "llm"},
+    {"id": "h2", "claim": "...", "truth": "...", "cv_evidence": "<the dated CV entry>",
+     "status": "pending", "source": "rule", "rule": "duration_clash", "rule_detail": {"...": "..."}}
+  ]
+}
+```
+
+- **`source`** — `"llm"`: drafted by the model where the JD asks for more than the CV backs.
+  `"rule"`: found by a deterministic date check (no model) — your CV's own "N years" outruns the years
+  its dated entries span (+0.5 y tolerance), read against `reference_date` (the bundle's
+  `generated_at`, see above). A sidecar without the field is model-drafted.
+- **A code guard decides what is shown:** a draft whose `cv_evidence` is neither a verbatim CV span
+  (whitespace/case/markdown-emphasis normalised) nor the literal `"none in CV"` is dropped and counted
+  in `dropped`, as are malformed and duplicate rows; the count is capped (`HONESTY_DRAFT_MAX_ROWS`, default 8).
+- **`status`** — `pending` → `accepted` / `edited` / `rejected`, set only by you: the Generate view's
+  accept/edit/reject panel, or `generate_context.py --review-honesty` one row at a time. There is no
+  accept-all. Only `accepted` and `edited` rows are written into `honesty_boundary[]` (hand-written
+  rows are kept; a claim already listed is not duplicated).
+- `load_bundle` **never reads the sidecar**, so an unconfirmed draft cannot reach any prompt.
+- Rows are drafted in English (they are instructions to the model); the answer language is still
+  decided per question.
 
 ### `candidate` — grammatical gender (optional)
 Polish past-tense verbs agree with the speaker (`zrobiłam` / `zrobiłem`). Without a hint the model

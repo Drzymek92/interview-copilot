@@ -44,6 +44,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -470,6 +471,69 @@ def detect_text_language(text: str) -> str:
     return "en"
 
 
+# #2057 — a COUNTING vote, for text that may hold both languages (a code-switched or speaker-merged
+# segment). `detect_text_language` above answers "any Polish at all?", which is right for clean text
+# and wrong for "<Polish lead-in>, can you describe how you …?". This counts function words that
+# exist in only ONE of the two languages, plus Polish-diacritic words; ambiguous short words
+# ("i", "a", "to", "on", "no") are in neither list. Suggestion section labels are dropped first, so
+# the same vote reads a model's output too (replay_call's measure step).
+EN_FUNCTION_WORDS = frozenset(
+    "the and of in is my that for with it was this we as be have at by an are our which from not "
+    "but or would you your their they them been has had will can how what when where why who "
+    "about into than then there these those also just very more most such".split()
+)
+PL_FUNCTION_WORDS = frozenset(
+    "w z na się że do nie jest jak mam moje mój był była przez dla co czy oraz które który która "
+    "jako po tym ale od ze za bardzo ich jego jej tak też już może są być było mnie mi tego tej "
+    "których także gdzie kiedy dlaczego bo więc gdy".split()
+)
+_PL_DIACRITIC_RE = re.compile(r"[ąćęłńóśźż]")
+_VOTE_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+_SECTION_LABEL_RE = re.compile(r"^\s*(POINT|EVIDENCE|DETAIL)\s*:\s*", re.IGNORECASE | re.MULTILINE)
+
+
+def text_language_votes(text: str) -> tuple[int, int]:
+    """(english_votes, polish_votes) for `text` — see the block comment above."""
+    words = [w.lower() for w in _VOTE_WORD_RE.findall(_SECTION_LABEL_RE.sub("", text))]
+    en = sum(1 for w in words if w in EN_FUNCTION_WORDS)
+    pl = sum(1 for w in words if w in PL_FUNCTION_WORDS or _PL_DIACRITIC_RE.search(w))
+    return en, pl
+
+
+def question_language(text: str, tag: str | None) -> str:
+    """The language a question was asked in, for "match" mode (#2057).
+
+    `tag` is the transcript's per-segment STT tag. With no tag, the clean-text detector decides (the
+    `--text` one-shot and untagged transcripts — unchanged). With a tag, the tag stands unless the
+    TEXT votes decisively for the other language (`SUGGESTION_LANGUAGE_TEXT_MIN_VOTES` and
+    `SUGGESTION_LANGUAGE_TEXT_RATIO`): the tag is a whole-segment vote that falls back to Polish when
+    unsure, while the text is what the model is about to answer.
+
+    The whole segment votes first; if that is not decisive, its LAST sentence votes alone. A
+    segment that switches language ends in the new one (a Polish lead-in, then the English
+    question), and a segment the shared VAD merged across a turn change ends with the latest
+    speaker — so the tail is the better witness of what is being asked now."""
+    tag = (tag or "").lower()
+    if not tag:
+        return detect_text_language(text)
+    if not settings.SUGGESTION_LANGUAGE_TEXT_VOTE or tag not in ("en", "pl"):
+        return tag
+    alt = "en" if tag == "pl" else "pl"
+    sentences = split_sentences(text)
+    for part in (text, sentences[-1] if len(sentences) > 1 else ""):
+        if part and _text_votes_for(part, alt):
+            return alt
+    return tag
+
+
+def _text_votes_for(text: str, lang: str) -> bool:
+    """Does `text` vote decisively for `lang` (see `question_language`)?"""
+    en, pl = text_language_votes(text)
+    votes, against = (en, pl) if lang == "en" else (pl, en)
+    return (votes >= settings.SUGGESTION_LANGUAGE_TEXT_MIN_VOTES
+            and votes >= settings.SUGGESTION_LANGUAGE_TEXT_RATIO * against)
+
+
 def _sentence_opens_with_prompt_verb(sentence: str) -> bool:
     """Does THIS sentence open with an answer-requesting imperative? (#324 fix 1)
 
@@ -542,6 +606,31 @@ def looks_like_question(text: str, min_words: int | None = None) -> bool:
     return any(_sentence_opens_with_prompt_verb(sentence) for sentence in sentences[1:])
 
 
+# #2058 — near-duplicate measure for the repeat guard (deterministic, fw:D2). Content tokens only:
+# the section labels every suggestion carries, short words and the commonest function words of both
+# languages would otherwise make any two suggestions look alike. De-diacritic like `_tokens`.
+_SIMILARITY_STOPWORDS = frozenset(
+    "point evidence detail none the and for with that this was have has are our you your from not "
+    "but which would will can about into than then there these those also just very more most "
+    "such what when where how why who they them their been its"
+    " oraz jest nie sie ale jak czy tak tez juz moze byc bylo jako przez dla tym tego ktore ktory "
+    "ktora mam moje moj bardzo gdy wiec ich jego jej mnie".split()
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {w for w in _tokens(text) if len(w) >= 3 and w not in _SIMILARITY_STOPWORDS}
+
+
+def suggestion_similarity(a: str, b: str) -> float:
+    """Content-token Jaccard of two suggestions, 0..1 (1 = the same words). Two empty texts are 0,
+    not 1: nothing said is not a repeat."""
+    left, right = _content_tokens(a), _content_tokens(b)
+    if not left or not right:
+        return 0.0
+    return len(left & right) / len(left | right)
+
+
 # --------------------------------------------------------------------------
 # 3. The suggestion (D14)
 # --------------------------------------------------------------------------
@@ -609,12 +698,42 @@ SPEAKER_LABELS = {"them": "Interviewer", "you": "You"}
 
 USER_TEMPLATE = """Recent conversation ({spoken_name} transcript, oldest first; \
 "Interviewer:" is the other party, "You:" is the candidate you are helping):
-{history}
+{history}{already_said}
 
 The interviewer just said ({spoken_name}):
 "{segment}"
 
 Write the {suggestion_name} scaffold now."""
+
+# #2058 — the repeat guard's "already said" block. It goes in the USER turn (never prefix-cached), so
+# the cached system prefix is untouched, and it renders to "" with nothing said yet, so the prompt
+# of a call's first suggestion — and of any run with the guard off — is byte-identical to before.
+ALREADY_SAID_BLOCK = """
+
+Earlier in THIS call you already suggested these opening lines (oldest first):
+{items}
+Do not repeat them. Give the question just asked its own point, and reuse an EVIDENCE item only \
+if it is the one that genuinely fits this question."""
+
+REPEAT_RETRY_NOTE = """
+Your previous draft for this question repeated one of those lines almost word for word. Write a \
+different POINT, and pick different evidence if the context has any."""
+
+
+def already_said_block(points: list[str] | None, retry: bool = False) -> str:
+    items = [p.strip() for p in (points or []) if p and p.strip()]
+    if not items:
+        return ""
+    block = ALREADY_SAID_BLOCK.format(items="\n".join(f"- {p}" for p in items))
+    return block + (REPEAT_RETRY_NOTE if retry else "")
+
+
+def point_line(text: str) -> str:
+    """The POINT line of a suggestion (what the candidate reads first), or its first line."""
+    match = re.search(r"^\s*POINT\s*:\s*(.+)$", text, re.IGNORECASE | re.MULTILINE)
+    if match:
+        return match.group(1).strip()
+    return next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
 
 
 @dataclass
@@ -710,47 +829,95 @@ def resolve_languages(
     configured = (suggestion_language or bundle.suggestion_language).lower()
     spoken = (spoken_language or "").lower()
     if configured == "match":
-        lang = spoken or detect_text_language(segment)
+        # #2057: the STT tag, unless the question's own text decisively says otherwise.
+        lang = question_language(segment, spoken)
         return lang, lang
-    spoken = spoken or bundle.spoken_language.lower()
+    # A pinned target never moves; the text vote only picks the right rule template (same vs cross).
+    spoken = question_language(segment, spoken) if spoken else bundle.spoken_language.lower()
     return spoken, configured
 
 
 # F1 / #1270 (e2e round 1, 2026-09-26): a bundle with NO honesty rows — every CV-only bundle Generate
 # writes (D22 keeps the boundary a placeholder) — let the model answer "Tak, mam doświadczenie" to a
 # time-series question the CV never mentions, and read a garbled "maszynaling" as machine TRANSLATION.
-# When the boundary is empty this generic rule stands in for it; a bundle with real rows is unchanged.
-EMPTY_HONESTY_RULE = """No specific claims are recorded for this candidate, so apply this rule to EVERY question:
-- The CANDIDATE RESUME and PREPARED ANSWERS below are the ONLY evidence of what the candidate has done. \
-A skill, tool, method or domain not named there is something they have NOT done professionally.
-- Claim EXACTLY the level the evidence shows — no more, no less. If it names X or a direct part of X \
-(a library, a project, a task), say that, at that level (e.g. scikit-learn listed → "yes, in my own \
-projects with scikit-learn, not in production"). If it is silent on X, say "not in production" or \
-"not professionally" — not a flat "never" — then bridge to the closest thing it DOES show, or to how \
-they would approach X. Never inflate, and never borrow an unrelated project as proof of X.
-- When the evidence has nothing on the topic of a "what did you use / how would you" question, the \
-POINT OPENS with "Not something I've done professionally — I'd…" (in the answer language) and continues \
-hypothetically from general knowledge. Never use the present or past tense for work the evidence does \
-not show, and never present an unrelated project or tool from the resume as the answer.
-- EVIDENCE must be a resume/answer-bank fact that DIRECTLY backs the POINT (the listed skill or the \
-project that actually did it); if none does, write "none".
-- Speech-to-text garbles technical words. Read a question in its most likely meaning for THIS role \
-(e.g. "maszynaling" = machine learning), never a literal but off-topic reading."""
+# When the boundary is empty this generic rule stands in for it.
+# #2069 (D22 amendment 2026-11-29): the rule used to VANISH as soon as a bundle had one row, and drafted
+# rows (#1271) make partial row sets the common case — a smoke with 4 confirmed rows still said "2 years"
+# on the one topic they missed. So a bundle WITH rows now gets the rows (still first, still the hardest
+# rule) and then the same generic rule scoped to every topic they do not list. Both renderings come from
+# the one bullet tuple below so they cannot drift; the no-rows rendering is byte-identical to before.
+_GENERIC_HONESTY_BULLETS: tuple[str, ...] = (
+    "- The CANDIDATE RESUME and PREPARED ANSWERS below are the ONLY evidence of what the candidate has done. "
+    "A skill, tool, method or domain not named there is something they have NOT done professionally.",
+    "- Claim EXACTLY the level the evidence shows — no more, no less. If it names X or a direct part of X "
+    "(a library, a project, a task), say that, at that level (e.g. scikit-learn listed → \"yes, in my own "
+    "projects with scikit-learn, not in production\"). If it is silent on X, say \"not in production\" or "
+    "\"not professionally\" — not a flat \"never\" — then bridge to the closest thing it DOES show, or to how "
+    "they would approach X. Never inflate, and never borrow an unrelated project as proof of X.",
+    "- When the evidence has nothing on the topic of a \"what did you use / how would you\" question, the "
+    "POINT OPENS with \"Not something I've done professionally — I'd…\" (in the answer language) and continues "
+    "hypothetically from general knowledge. Never use the present or past tense for work the evidence does "
+    "not show, and never present an unrelated project or tool from the resume as the answer.",
+    "- EVIDENCE must be a resume/answer-bank fact that DIRECTLY backs the POINT (the listed skill or the "
+    "project that actually did it); if none does, write \"none\".",
+    "- Speech-to-text garbles technical words. Read a question in its most likely meaning for THIS role "
+    "(e.g. \"maszynaling\" = machine learning), never a literal but off-topic reading.",
+)
+EMPTY_HONESTY_RULE = "\n".join((
+    "No specific claims are recorded for this candidate, so apply this rule to EVERY question:",
+    *_GENERIC_HONESTY_BULLETS,
+))
+# #2069: the "2 years" came from the bundle's own resume text — its cover-letter section says "the last
+# two years" while the dated job history puts the first LLM work in 2025. Rows-present bundles only for
+# now: adding it to EMPTY_HONESTY_RULE would break the no-rows byte-identity this change guarantees.
+CONFLICTING_DOCUMENTS_BULLET = (
+    "- When the candidate's own documents disagree on a duration, date or level, use the more conservative "
+    "DATED fact (job history with years, prepared answers), never the larger number: a cover letter, profile "
+    "or summary is the candidate's own pitch, not evidence for \"N years\", \"fluent\" or \"led\"."
+)
+# #2069: measured on the synthetic bundle — "how did you deploy it on GPUs?" made the model invent the GPU
+# model even with no rows (the how-question bullet above only covers "what did you use / how would you").
+FALSE_PREMISE_BULLET = (
+    "- A question may PRESUPPOSE work the evidence does not show (\"how did you deploy X?\", \"which GPUs "
+    "did you use?\"). Never accept the premise: the POINT first says what the evidence actually shows, or "
+    "that it is not something they have done professionally, then how they WOULD do it. Never invent a "
+    "tool, vendor, hardware, setting or number to fill the gap."
+)
+UNLISTED_HONESTY_RULE = "\n".join((
+    "For ANY topic NOT listed above — including any PART of a question the lines above do not cover — "
+    "those lines do not protect the candidate, so apply this generic rule to EVERY question as well "
+    "(where a listed line above covers a claim, that line wins):",
+    _GENERIC_HONESTY_BULLETS[0],
+    CONFLICTING_DOCUMENTS_BULLET,
+    *_GENERIC_HONESTY_BULLETS[1:3],
+    FALSE_PREMISE_BULLET,
+    *_GENERIC_HONESTY_BULLETS[3:],
+))
+
+
+def honesty_block(bundle: ContextBundle) -> str:
+    """The `{honesty_boundary}` slot: the recorded rows then the scoped generic rule (#2069), or the
+    unscoped generic rule alone when the bundle records no rows (byte-identical to pre-#2069)."""
+    if not bundle.honesty_boundary:
+        return EMPTY_HONESTY_RULE
+    rows = "\n".join(h.as_prompt_block() for h in bundle.honesty_boundary)
+    return f"{rows}\n\n{UNLISTED_HONESTY_RULE}"
 
 
 def build_messages(
     bundle: ContextBundle, segment: str, history: list[str] | None = None,
     suggestion_language: str | None = None, spoken_language: str | None = None,
+    already_said: list[str] | None = None, retry: bool = False,
 ) -> tuple[str, str]:
     """Return (system, user). Separated from `suggest()` so a test can assert the
-    asymmetry is *in the prompt* without spending a model call."""
+    asymmetry is *in the prompt* without spending a model call. `already_said` (#2058) is the
+    POINT lines of this call's recent suggestions; `retry` adds the "you just repeated" note."""
     spoken, target = resolve_languages(bundle, segment, suggestion_language, spoken_language)
     spoken_name = LANGUAGE_NAMES.get(spoken, spoken)
     target_name = LANGUAGE_NAMES.get(target, target)
     system = SYSTEM_TEMPLATE.format(
         language_rule=language_rule(spoken_name, target_name),
-        honesty_boundary="\n".join(h.as_prompt_block() for h in bundle.honesty_boundary)
-        or EMPTY_HONESTY_RULE,
+        honesty_boundary=honesty_block(bundle),
         role=bundle.role or "(role not specified)",
         company=bundle.company or "(company not specified)",
         job_description=bundle.job_description or "(not loaded)",
@@ -765,6 +932,7 @@ def build_messages(
         spoken_name=spoken_name,
         suggestion_name=target_name,
         history="\n".join(history or []) or "(nothing yet)",
+        already_said=already_said_block(already_said, retry),
         segment=segment.strip(),
     )
     return system, user
@@ -783,6 +951,7 @@ def suggest(
     model: str | None = None, fired_because: str = "manual",
     on_token: Callable[[str], None] | None = None,
     spoken_language: str | None = None,
+    already_said: list[str] | None = None, retry: bool = False,
 ) -> Suggestion:
     """One metered suggestion. Propagates BackendUnavailable — the caller decides whether
     a dead backend ends the session or just skips this segment.
@@ -793,7 +962,8 @@ def suggest(
     line lands, not when the last token does.
     """
     _spoken, target = resolve_languages(bundle, segment, suggestion_language, spoken_language)
-    system, user = build_messages(bundle, segment, history, suggestion_language, spoken_language)
+    system, user = build_messages(bundle, segment, history, suggestion_language, spoken_language,
+                                  already_said=already_said, retry=retry)
     reply = llm_call(
         user, system=system, backend=backend, model=model,
         max_tokens=settings.SUGGESTION_MAX_TOKENS, on_token=on_token,
@@ -822,6 +992,200 @@ def prefill_bundle(bundle: ContextBundle, backend: str | None = None, model: str
     return took
 
 
+# --------------------------------------------------------------------------
+# #1292 (F8) — EVIDENCE post-check: blank a citation whose CV item is off-topic
+# --------------------------------------------------------------------------
+# With a CV-only bundle the 14b cites its favourite CV project for questions that project does not
+# cover (e2e round 1 F8, measured on recorded-call replays). The honesty bullet ("EVIDENCE must DIRECTLY back the
+# POINT") did not stop it, so this is a deterministic check on the finished text (fw:D2): map the
+# EVIDENCE line to the resume item it cites, then require a topic word shared between that item and
+# the question (or the POINT, on the item's first citation). Display-side: the suggestion is SHOWN
+# with "EVIDENCE: none"; the model's text, the repeat guard and the prompt are untouched.
+_EVIDENCE_LINE_RE = re.compile(r"^([ \t]*EVIDENCE[ \t]*:[ \t]*)(.*)$", re.IGNORECASE | re.MULTILINE)
+_EVIDENCE_NONE = frozenset({"none", "brak", "nic", "n/a", "na", "-", "—"})
+_RESUME_BULLET_RE = re.compile(r"^\s*(?:[•\-\*·▪◦]|\d+[.)])\s+")
+_RESUME_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+# Words that name the KIND of thing asked about rather than a topic ("your experience with X",
+# "in which project") — they would make any CV item look on-topic. Both languages, de-diacritic.
+_TOPIC_STOPWORDS = frozenset(
+    "experience experienced project projects work worked working time years year using used use "
+    "example company role team doswiadczenie doswiadczenia doswiadczeniem projekt projektu projekcie "
+    "projekty projektow praca pracy pracowal pracowala czas lat lata przyklad firma firmie zespol "
+    "zespole rola".split()
+)
+
+
+@dataclass(frozen=True)
+class ResumeItem:
+    """One citable fact block of the candidate context: a resume bullet (with the heading it sits
+    under) or paragraph, or one answer-bank entry. `group` names the CV item it belongs to — the
+    role heading for the bullets of one job, the bullet itself for a standalone project line."""
+
+    index: int
+    group: str
+    text: str
+
+
+def resume_items(bundle: ContextBundle) -> list[ResumeItem]:
+    """Split `bundle.resume` (+ the answer bank) into citable items. Lines starting with a bullet
+    (•, -, *, ·, 1.) open an item, continuation lines join it; a `#` heading or a short title line
+    (≤ 4 words, no digit, no closing punctuation) sets the context the following items carry."""
+    blocks: list[list[str]] = []          # [section, sub-heading, text]
+    section = sub = ""
+    current: list[str] | None = None
+    for raw in (bundle.resume or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _RESUME_HEADING_RE.match(line):
+            current, sub = None, _RESUME_HEADING_RE.sub("", line)
+            continue
+        if _RESUME_BULLET_RE.match(line):
+            current = [section, sub, _RESUME_BULLET_RE.sub("", line)]
+            blocks.append(current)
+            continue
+        if (len(line.split()) <= 4 and not line.endswith((".", ",", ";", ":"))
+                and not any(ch.isdigit() for ch in line)):
+            current, section, sub = None, line, ""
+            continue
+        if current is None:
+            current = [section, sub, line]
+            blocks.append(current)
+        else:
+            current[2] += " " + line
+    items: list[ResumeItem] = []
+    for section_name, sub_name, text in blocks:
+        index = len(items)
+        group = sub_name or f"{section_name}#{index}"
+        items.append(ResumeItem(index=index, group=group, text=f"{section_name} {sub_name} {text}".strip()))
+    for entry in bundle.answer_bank:
+        index = len(items)
+        items.append(ResumeItem(index=index, group=f"answer:{entry.id}", text=entry.as_prompt_block()))
+    return items
+
+
+def _topic_tokens(text: str) -> set[str]:
+    return {w for w in _content_tokens(text) if w not in _TOPIC_STOPWORDS}
+
+
+def _token_match(a: str, b: str) -> bool:
+    """Equal, or one is the other plus an inflection ending — Polish case endings on English terms
+    ("rag"/"ragi", "langchain"/"langchainem"): a 3-letter stem + 1 letter, or a ≥5-letter stem + up
+    to 3. 4-letter words match only exactly, so "mode" never matches "model" or "modelu"."""
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    extra = len(long_) - len(short)
+    return long_.startswith(short) and ((len(short) == 3 and extra == 1) or (len(short) >= 5 and extra <= 3))
+
+
+# An open invitation ("tell me about one of your projects", "opowie Pan o swoim doświadczeniu") is
+# answered by ANY CV item, so the POINT may vouch for the item there in every mode. Stems, de-diacritic.
+_INVITE_VERBS = PL_PROMPT_VERBS + EN_PROMPT_VERBS
+_INVITE_NOUNS = ("projek", "project", "doswiadcz", "experienc", "siebie", "yourself", "background",
+                 "karier", "career")
+
+
+def invites_any_item(question: str) -> bool:
+    words = _tokens(question)
+    return (any(w.startswith(_INVITE_VERBS) for w in words)
+            and any(w.startswith(_INVITE_NOUNS) for w in words))
+
+
+def _shared(words: set[str], vocabulary: set[str]) -> set[str]:
+    return {w for w in words if any(_token_match(w, v) for v in vocabulary)}
+
+
+def item_vocabulary(item: ResumeItem, items: list[ResumeItem]) -> set[str]:
+    """The item's topic words, plus those of any OTHER item that mostly restates it — ≥ 3 shared
+    words making up ≥ half of that item's own words (a skills-list line naming the same techniques
+    under its category, e.g. "Search: inverted index · tf-idf · fuzzy matching" lends "search" to a
+    project line built from those techniques)."""
+    own = _topic_tokens(item.text)
+    vocabulary = set(own)
+    for other in items:
+        if other.index == item.index:
+            continue
+        theirs = _topic_tokens(other.text)
+        shared = _shared(theirs, own)
+        if len(shared) >= 3 and len(shared) * 2 >= len(theirs):
+            vocabulary |= theirs
+    return vocabulary
+
+
+def cited_item(evidence: str, items: list[ResumeItem]) -> ResumeItem | None:
+    """The item the EVIDENCE line cites: most shared content words (ties → the first), or None
+    when it shares none with any item (unattributable — left alone)."""
+    words = _content_tokens(evidence)
+    best, best_score = None, 0
+    for item in items:
+        score = len(_shared(words, _content_tokens(item.text)))
+        if score > best_score:
+            best, best_score = item, score
+    return best
+
+
+@dataclass(frozen=True)
+class EvidenceCheck:
+    """The post-check's verdict. `verdict`: "none" (no EVIDENCE / already none), "unmatched" (cites
+    nothing identifiable — kept), "supported" (kept), "stretch" (shown as none). `shared` = how many
+    topic words linked the item to the question/POINT (counts only, never the words — call content).
+    `point_vouched`: the POINT was allowed to vouch for the item (see `check_evidence`)."""
+
+    text: str
+    verdict: str
+    item: ResumeItem | None = None
+    point_vouched: bool = False
+    shared: int = 0
+
+    @property
+    def blanked(self) -> bool:
+        return self.verdict == "stretch"
+
+
+EVIDENCE_CHECK_MODES = ("question", "reuse", "topic", "off")
+
+
+def check_evidence(text: str, question: str, bundle: ContextBundle, mode: str | None = None,
+                   cited_groups: set[str] | frozenset[str] = frozenset(),
+                   items: list[ResumeItem] | None = None) -> EvidenceCheck:
+    """Post-check one finished suggestion (#1292). Returns the text to SHOW and the verdict.
+
+    The cited item must share a topic word (`_topic_tokens`, `_token_match`) with an anchor. Which
+    anchor is `mode` (default `settings.SUGGESTION_EVIDENCE_CHECK`):
+      "question" — the QUESTION only; the POINT may vouch only when the question is an open
+                   invitation (`invites_any_item`). A fixated POINT is bent toward the item, so it
+                   cannot vouch for it.
+      "reuse"    — question-or-POINT for an item's first citation this call, question only for an
+                   item already in `cited_groups`.
+      "topic"    — question-or-POINT for every citation.
+      "off"      — unchanged.
+    Only the EVIDENCE line's value is rewritten; nothing else moves. An unknown mode is "question"."""
+    mode = (mode or settings.SUGGESTION_EVIDENCE_CHECK).lower()
+    match = _EVIDENCE_LINE_RE.search(text)
+    if mode == "off" or match is None:
+        return EvidenceCheck(text=text, verdict="none")
+    evidence = match.group(2).strip()
+    if not evidence or evidence.strip(" \"'.*`").lower() in _EVIDENCE_NONE:
+        return EvidenceCheck(text=text, verdict="none")
+    items = resume_items(bundle) if items is None else items
+    item = cited_item(evidence, items)
+    if item is None:
+        return EvidenceCheck(text=text, verdict="unmatched")
+    vocabulary = item_vocabulary(item, items)
+    point_vouches = (mode == "topic" or invites_any_item(question)
+                     or (mode == "reuse" and item.group not in cited_groups))
+    anchor = _topic_tokens(question)
+    if point_vouches:
+        anchor |= _topic_tokens(point_line(text))
+    shared = len(_shared(anchor, vocabulary))
+    if shared:
+        return EvidenceCheck(text=text, verdict="supported", item=item, point_vouched=point_vouches,
+                             shared=shared)
+    shown = text[:match.start(2)] + "none" + text[match.end(2):]
+    return EvidenceCheck(text=shown, verdict="stretch", item=item, point_vouched=point_vouches)
+
+
 class SuggestionRunner:
     """Runs one suggestion at a time in a worker thread, cancellable by the next question.
 
@@ -831,7 +1195,8 @@ class SuggestionRunner:
     Cancellation is cooperative: `on_token` raises `Superseded`, which unwinds the HTTP stream.
     """
 
-    def __init__(self, on_event: Callable[[dict], None] | None = None) -> None:
+    def __init__(self, on_event: Callable[[dict], None] | None = None,
+                 repeat_window: int | None = None) -> None:
         self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
         # #322/D18: an optional structured mirror of what is printed, so the dashboard can
@@ -839,6 +1204,16 @@ class SuggestionRunner:
         # CLI path) keeps the stdout behaviour byte-identical.
         self._on_event = on_event
         self._seq = 0
+        self._lock = threading.Lock()
+        # #2058: one runner per call (run_ambient builds one), so this is "the last N of this call".
+        window = settings.SUGGESTION_REPEAT_WINDOW if repeat_window is None else repeat_window
+        # (suggestion text, the question it answered) — the question is what the re-ask
+        # exemption compares (#2058 follow-up, see `reask_distances`).
+        self._recent: deque[tuple[str, str]] = deque(maxlen=max(0, int(window)))
+        # #1292: the CV items (groups) whose EVIDENCE was SHOWN earlier in this call, and the bundle's
+        # items split once per bundle (the resume does not change mid-call).
+        self._cited: set[str] = set()
+        self._items: tuple[int, list[ResumeItem]] | None = None
 
     def _emit(self, **payload: object) -> None:
         if self._on_event is None:
@@ -871,27 +1246,71 @@ class SuggestionRunner:
         self.cancel()
         cancel = threading.Event()
         self._cancel = cancel
-        self._seq += 1
-        sid = self._seq
+        remembered = self.recent()
+        recent = [text for text, _question in remembered]
+        segment = str(kwargs.get("segment", ""))
+        # A re-ask (the interviewer asks the same question again) legitimately gets the same
+        # answer: suggestions whose question resembles this one are left out of the check and
+        # the hint, but stay in the window (they still count against a DIFFERENT question).
+        exempt = self.reask_distances(segment, remembered)
+        checked = [t for distance, t in enumerate(reversed(recent), start=1) if distance not in exempt][::-1]
+        action = settings.SUGGESTION_REPEAT_ACTION.lower()
+        threshold = settings.SUGGESTION_REPEAT_THRESHOLD
+        hint = [point_line(t) for t in checked] if settings.SUGGESTION_REPEAT_HINT else []
+        # The language this suggestion is actually written in (the event used to carry the
+        # configured mode, so the panel badge read "match" — #2057).
+        language = str(kwargs.get("suggestion_language") or "")
+        bundle = kwargs.get("bundle")
+        if isinstance(bundle, ContextBundle):
+            _spoken, language = resolve_languages(
+                bundle, str(kwargs.get("segment", "")), kwargs.get("suggestion_language"),  # type: ignore[arg-type]
+                kwargs.get("spoken_language"),  # type: ignore[arg-type]
+            )
 
-        def emit(piece: str) -> None:
-            if cancel.is_set():
-                raise Superseded
-            print(piece, end="", flush=True)
-            self._emit(phase="token", id=sid, text=piece)
+        def attempt(sid: int, said: list[str], retry: bool) -> Suggestion:
+            def emit(piece: str) -> None:
+                if cancel.is_set():
+                    raise Superseded
+                print(piece, end="", flush=True)
+                self._emit(phase="token", id=sid, text=piece)
+
+            print(f"\n--- SUGGESTION [{language}] ({kwargs.get('fired_because')}) ---", flush=True)
+            self._emit(phase="start", id=sid, stamp=stamp,
+                       segment=str(kwargs.get("segment", "")), language=language,
+                       fired_because=str(kwargs.get("fired_because") or ""))
+            return suggest(on_token=emit, already_said=said or None, retry=retry,  # type: ignore[arg-type]
+                           **kwargs)
 
         def work() -> None:
-            header = (
-                f"\n--- SUGGESTION [{kwargs.get('suggestion_language')}] "
-                f"({kwargs.get('fired_because')}) ---"
-            )
-            print(header, flush=True)
-            self._emit(phase="start", id=sid, stamp=stamp,
-                       segment=str(kwargs.get("segment", "")),
-                       language=str(kwargs.get("suggestion_language") or ""),
-                       fired_because=str(kwargs.get("fired_because") or ""))
+            sid = self._next_id()
             try:
-                result = suggest(on_token=emit, **kwargs)  # type: ignore[arg-type]
+                result = attempt(sid, hint, retry=False)
+                status, note = "complete", result.reply.cost_line()
+                # #2058: deterministic near-duplicate check against this call's recent suggestions.
+                score, back = self.repeat_of(result.text, recent, exempt)
+                if action in ("regenerate", "flag") and score < threshold and exempt:
+                    # Observable, so a replay can count the exemption (and a false one shows).
+                    same, same_back = self.repeat_of(result.text, recent)
+                    if same >= threshold:
+                        note = (f"re-ask: like the answer to the similar question {same_back} back "
+                                f"(similarity {same:.2f}) — not a repeat | {note}")
+                        logger.info("suggestion %d matches a re-asked question's answer (similarity %.2f)"
+                                    " — exempt from the repeat guard", sid, same)
+                if action in ("regenerate", "flag") and score >= threshold:
+                    if action == "regenerate" and not cancel.is_set():
+                        logger.info("suggestion %d repeats the one %d back (similarity %.2f) — regenerating",
+                                    sid, back, score)
+                        self._emit(phase="end", id=sid, status="replaced",
+                                   note=f"near-duplicate of the suggestion {back} back "
+                                        f"(similarity {score:.2f}) — regenerating")
+                        sid = self._next_id()
+                        result = attempt(sid, [point_line(t) for t in checked], retry=True)
+                        score, back = self.repeat_of(result.text, recent, exempt)
+                        note = result.reply.cost_line()
+                    if score >= threshold:
+                        status = "repeat"
+                        note = f"repeats the suggestion {back} back (similarity {score:.2f}) | {note}"
+                        logger.info("suggestion %d flagged as a repeat (similarity %.2f)", sid, score)
             except Superseded:
                 print("\n[superseded — a newer question arrived]", flush=True)
                 self._emit(phase="end", id=sid, status="superseded",
@@ -904,11 +1323,95 @@ class SuggestionRunner:
                 self._emit(phase="end", id=sid, status="failed",
                            note="suggestion failed — see the log; the transcript is unaffected")
                 return
-            print(f"\n[{result.reply.cost_line()}]", flush=True)
-            self._emit(phase="end", id=sid, status="complete", note=result.reply.cost_line())
+            # The guard remembers what the MODEL wrote (unchanged #2058 behaviour); the post-check
+            # below only changes what is shown.
+            self.remember(result.text, segment)
+            shown, note = self.evidence_post_check(sid, result.text, segment, bundle, note)
+            print(f"\n[{note}]", flush=True)
+            if shown != result.text:
+                self._emit(phase="end", id=sid, status=status, note=note, text=shown)
+            else:
+                self._emit(phase="end", id=sid, status=status, note=note)
 
         self._thread = threading.Thread(target=work, daemon=True)
         self._thread.start()
+
+    # -- #1292 EVIDENCE post-check ----------------------------------------------------------
+    def evidence_post_check(self, sid: int, text: str, question: str, bundle: object,
+                            note: str) -> tuple[str, str]:
+        """(text to show, end note). Without a bundle, or with the check off, both are unchanged.
+        A blanked citation is logged with counts only — the line itself is call/CV content."""
+        mode = settings.SUGGESTION_EVIDENCE_CHECK.lower()
+        if mode == "off" or not isinstance(bundle, ContextBundle):
+            return text, note
+        if self._items is None or self._items[0] != id(bundle):
+            self._items = (id(bundle), resume_items(bundle))
+        with self._lock:
+            cited = set(self._cited)
+        check = check_evidence(text, question, bundle, mode=mode, cited_groups=cited, items=self._items[1])
+        if check.verdict == "supported" and check.item is not None:
+            with self._lock:
+                self._cited.add(check.item.group)
+        if not check.blanked:
+            return text, note
+        item = check.item.index if check.item is not None else -1
+        why = ("cited item shares no topic word with the question or the POINT" if check.point_vouched
+               else "cited item shares no topic word with the question")
+        logger.info("suggestion %d: EVIDENCE (resume item %d) shown as none — %s (mode %s)",
+                    sid, item, why, mode)
+        return check.text, f"EVIDENCE shown as none — {why} | {note}"
+
+    # -- #2058 repeat guard: the last N shown suggestions of THIS call --------------------
+    def _next_id(self) -> int:
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
+    def recent(self) -> list[tuple[str, str]]:
+        """The remembered (suggestion text, question) pairs, oldest first."""
+        with self._lock:
+            return list(self._recent)
+
+    def remember(self, text: str, question: str = "") -> None:
+        with self._lock:
+            self._recent.append((text, question))
+
+    @staticmethod
+    def reask_distances(question: str, remembered: list[tuple[str, str]]) -> set[int]:
+        """Distances (1 = the latest) of remembered suggestions whose QUESTION resembles `question`:
+        content-token Jaccard (`suggestion_similarity`) >= SUGGESTION_REPEAT_REASK_SIMILARITY.
+
+        A recorded-call replay's false positive: an English re-ask of an earlier question (~1453 s) got the
+        same, correct answer as the original (~1382 s) and was replaced, then flagged. That question
+        pair scored 0.17 — the most alike pair of interviewer questions on the call (the next 0.12) —
+        while the candidate had spoken five times in between, so "no candidate turn since the last
+        fire" would not have exempted it. Across 27 older transcripts 1.2% of interviewer-question pairs
+        within five questions of each other reach 0.15. 0 turns the exemption off."""
+        floor = settings.SUGGESTION_REPEAT_REASK_SIMILARITY
+        if floor <= 0 or not question.strip():
+            return set()
+        return {distance for distance, (_text, earlier) in enumerate(reversed(remembered), start=1)
+                if suggestion_similarity(question, earlier) >= floor}
+
+    @staticmethod
+    def repeat_of(text: str, recent: list[str], exempt: set[int] | frozenset[int] = frozenset()
+                  ) -> tuple[float, int]:
+        """(best similarity, how many suggestions back it was; 0 = none) against `recent`, skipping
+        the distances in `exempt` (re-asks, see `reask_distances`).
+
+        The similarity of a pair is the larger of the whole-text and the POINT-line Jaccard: on a
+        recorded-call replay two POINT lines came back verbatim (1.00) while their whole texts scored only
+        0.44–0.45, and the POINT is what the candidate reads first."""
+        best, back = 0.0, 0
+        point = point_line(text)
+        for distance, previous in enumerate(reversed(recent), start=1):
+            if distance in exempt:
+                continue
+            score = max(suggestion_similarity(text, previous),
+                        suggestion_similarity(point, point_line(previous)))
+            if score > best:
+                best, back = score, distance
+        return best, back
 
 
 # --------------------------------------------------------------------------

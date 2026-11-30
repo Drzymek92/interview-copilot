@@ -160,6 +160,11 @@ cp -r examples/sessions/example_ai_engineer scripts/inputs/sessions/my_interview
 
 `scripts/inputs/` is gitignored — your real interview data never leaves your machine.
 
+The **Generate** view (or `scripts/generate_context.py`) can build a bundle from a JD + your CV and
+**draft honesty-boundary rows** for you to accept, edit or reject one by one — drafts wait in a
+`honesty_drafts.json` sidecar and only the rows you confirm are written into the bundle (see
+[`docs/SESSION_BUNDLE.md`](docs/SESSION_BUNDLE.md)).
+
 ---
 
 ## Running it

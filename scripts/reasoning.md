@@ -62,6 +62,26 @@ A gap stated plainly costs nothing; a claim that collapses under one follow-up e
 loop still invented a LoRA-vs-full-training trade-off, because fine-tuning had no row. Adding one
 fixed it. **Any new topic area needs its own row** — the model will otherwise round up helpfully.
 
+**Rows may now be DRAFTED, never auto-written (D22 amendment 2026-11-28, #1271).** Generate can draft rows
+from the user's CV + JD into `<session>/honesty_drafts.json`; `load_bundle` never reads that sidecar, so only
+rows the user accepted/edited (written into `bundle.json`) ever reach this prompt — see
+`generate_context.md`. The listed-only limit applies to drafted rows too: in the 2026-11-29 smoke a trap
+question on the one hand-written topic the drafts missed (years of LLM work) still overclaimed.
+
+**Rows + the generic rule for everything else (D22 amendment 2026-11-29, #2069).** `honesty_block(bundle)`
+fills the `{honesty_boundary}` slot: no rows → `EMPTY_HONESTY_RULE` alone (bytes frozen by a test hash);
+rows → the rows, a blank line, then `UNLISTED_HONESTY_RULE` — the same bullets (`_GENERIC_HONESTY_BULLETS`, one
+source) under a header scoping them to any topic or part of a question the rows don't list (a row wins), plus
+two rows-only lines: `CONFLICTING_DOCUMENTS_BULLET` (the more conservative DATED fact wins over a cover
+letter's "N years") and `FALSE_PREMISE_BULLET` (don't accept "how did you deploy it on GPUs?"; never invent a
+tool/hardware/number). +534 tokens (cl100k proxy) per rows-present bundle, +0 otherwise. Measured on the
+synthetic test-persona bundle, 14b, 3 runs/arm (most arms 1 distinct output, so runs ≈ repeats):
+the presupposing cloud trap stopped overclaiming with all 5 rows (3/3 → 0/3) and stopped inventing a GPU with
+3 rows (but still says "deployed it in the cloud"); **the duration trap still says "2 lata" with the duration
+row absent (3/3 → 3/3)** — five wordings of the dated-fact line failed, so a duration contradiction still
+needs its own row. Prompt wording here is fragile: one variant that fixed the presupposing trap also made a
+normal FastAPI answer claim "implemented Redis caching" — re-run the arms after any edit to these bullets.
+
 ### 2. Trigger policy (D20, closes G6) — `looks_like_question()`
 Deterministic pl/en rule, no model call. Fires on an explicit `?`, an interrogative in the first
 three words, or an answer-requesting imperative in the first two — minus a list of Polish discourse
@@ -169,6 +189,21 @@ prompt. Forcing `--suggestion-language en`/`pl` overrides it (then a Polish ques
 English uses the cross-lingual rule). The spoken side tracks the real question language even when
 forced, so the correct rule is chosen either way.
 
+**The tag gets a second opinion from the text — `question_language()` (#2057, 2026-11-27).** The STT
+tag is a whole-segment vote that falls back to Polish below `STT_LANGUAGE_MIN_PROB`. On a recorded test
+call that put two English interviewer turns into `them (pl)`: an English question after a short Polish
+lead-in (vote en p=0.53) and a segment the shared VAD merged across a turn change (vote pl p=0.63) —
+both decoded as English text, both answered in Polish. Now, with a tag present, a deterministic count
+of one-language-only function words (`text_language_votes`, plus Polish-diacritic words) may override
+it — only when DECISIVE (`SUGGESTION_LANGUAGE_TEXT_MIN_VOTES` = 3 votes and
+`SUGGESTION_LANGUAGE_TEXT_RATIO` = 2× the tag language's). The whole segment votes first; if that is
+not decisive, its last sentence votes alone (a switch ends in the new language; a merged segment ends
+with the latest speaker). Untagged text keeps `detect_text_language`. A pinned `en`/`pl` target never
+moves — only the rule template follows the text. Off switch: `SUGGESTION_LANGUAGE_TEXT_VOTE=0`. On the
+28 tagged transcripts in `scripts/outputs/` (2205 lines) it flips 4 lines; on that recorded call, exactly
+the 2 above. The suggestion event now carries the RESOLVED language (the panel badge used to say
+`match`).
+
 ⚠️ **The two rules are separate on purpose.** One template with the languages substituted in emitted
 *"write your entire answer in Polish, never in Polish"* — caught by a test, and it made
 `llama3.2:3b` abandon the question and translate the interview plan instead (3/3 reps).
@@ -233,6 +268,82 @@ question prompts speak ABOUT them and are unchanged.
 `cl100k_base` as a proxy — the repo has no offline tokenizer for the served model) on two real
 interview bundles (9067 → 9142 and 10308 → 10383), ~0.8%. Whether it fixes the mixed forms
 in practice is **not measured** (no live call in #2039).
+
+### 3d. Repeat guard — `SuggestionRunner` (#2058, 2026-11-27)
+One runner per call, so it keeps the last `SUGGESTION_REPEAT_WINDOW` (5) **shown** suggestions of that
+call. After each call it scores the new text with `suggestion_similarity` — content-token Jaccard
+(de-diacritic, ≥ 3 letters, minus section labels and common function words) — against each remembered
+one, whole text AND POINT line, the larger wins (`repeat_of`; on the replay two verbatim POINTs sat in
+whole texts scoring only 0.44–0.45). At ≥ `SUGGESTION_REPEAT_THRESHOLD` (0.5):
+`SUGGESTION_REPEAT_ACTION="regenerate"` ends the draft as `replaced` and streams ONE retry under a new
+id with `REPEAT_RETRY_NOTE`; a retry that still repeats ends `repeat` (shown, with the similarity in
+the note). `"flag"` skips the retry; `"off"` skips the check. Superseded and failed drafts are never
+remembered.
+
+**Re-ask exemption (2026-11-28).** The runner remembers each shown suggestion WITH the question it
+answered. Before the check, `reask_distances` marks every remembered suggestion whose question has
+content-token Jaccard (`suggestion_similarity`) ≥ `SUGGESTION_REPEAT_REASK_SIMILARITY` (0.15) with the new
+question; those are skipped by the check and by the hint, but stay in the window, so the same answer to
+a DIFFERENT question is still caught. When an exempted one is what the new text matches, the `end` note
+starts `re-ask:` (status stays `complete`). Why this rule and not "no candidate turn since the last fire":
+on a recorded-call replay the false positive was an English re-ask (~1453 s live) of an earlier question
+(~1382 s) with five candidate lines in between; the question pair scored 0.17 — the most alike pair of
+interviewer questions on the call (next 0.12) — and on 27 older transcripts 1.2% of interviewer-question
+pairs within five questions of each other reach 0.15. `0` turns the exemption off. Env-only (not a D36
+UI knob). D20/D23 and the cooldown are untouched — the guard only acts on what they let through.
+The dashboard logs `complete` and `repeat` to `live_suggestions_<stamp>.jsonl`, never `replaced`.
+The three knobs are D36 UI settings (Call group).
+
+⚠️ **The "already said" hint is OFF by default, because it was measured to backfire.**
+`SUGGESTION_REPEAT_HINT=1` lists the remembered POINT lines in the USER turn (`ALREADY_SAID_BLOCK`; the
+user turn is not prefix-cached, and with nothing listed the prompt is byte-identical to before). On a
+recorded-call replay (3 runs per arm) it made suggestions MORE alike — mean best similarity 0.09–0.11 →
+0.15–0.185 in every run, POINT near-duplicates 0/0/0 → 2/2/1 (verbatim): showing the model its earlier
+lines primes it to reuse them. The guard's retry still shows them, with `REPEAT_RETRY_NOTE`, because by then
+the model has already repeated one.
+
+### 3e. EVIDENCE post-check — `check_evidence()` (#1292, F8, 2026-11-30)
+With a CV-only bundle the 14b cites its favourite CV project as EVIDENCE for questions that project does
+not cover (e2e round 1 F8) — the prompt's "EVIDENCE must DIRECTLY back the POINT" bullet did not
+stop it. So each FINISHED suggestion is checked in code (fw:D2) and a stretch citation is **shown** as
+`EVIDENCE: none`:
+
+1. `resume_items(bundle)` splits the resume into citable items — one per bullet (continuation lines
+   joined), carrying the heading it sits under; a `#` heading or a short title line (≤ 4 words, no digit,
+   no closing punctuation) is context, not an item; plus one item per answer-bank entry. `group` = the
+   `###` role heading for a job's bullets, the bullet itself for a standalone project line.
+2. `cited_item(evidence, items)` = the item sharing the most content words with the EVIDENCE line
+   (`_content_tokens`); none shared → `unmatched`, **kept** (nothing to attribute, so nothing to judge).
+3. `item_vocabulary` = the item's topic words (`_topic_tokens` = content words minus `_TOPIC_STOPWORDS`,
+   the "experience / project / work / time" words that would make any item look on-topic) plus those of
+   any other item that mostly restates it (≥ 3 shared words AND ≥ half of that item's words — a skills-list
+   line naming the same techniques lends its category word, e.g. "Search: inverted index · tf-idf" lends
+   "search" to a project built on them).
+4. The item must share a word (`_token_match`: equal, or a Polish ending on an English term — 3-letter stem
+   + 1, ≥ 5-letter stem + ≤ 3; 4-letter words exact, so `mode` ≠ `model`) with the anchor set by
+   `SUGGESTION_EVIDENCE_CHECK`:
+   - **`question` (default)** — the interviewer's question only. The POINT may also vouch when the
+     question is an open invitation (`invites_any_item`: a D20 prompt-verb stem AND a project/experience/
+     yourself stem — "opowie Pan o swoim projekcie").
+   - `reuse` — the POINT may vouch on an item's FIRST citation this call; a re-citation needs the question.
+   - `topic` — question-or-POINT always (the rule first proposed). Too weak: a fixated POINT is bent
+     toward the item and usually NAMES it, so it always overlaps.
+   - `off` — no check.
+   No shared word → only the EVIDENCE line's value becomes `none`; POINT, bullets and DETAIL are untouched.
+
+**Wiring.** `SuggestionRunner.evidence_post_check` runs after the #2058 repeat check on the attempt that
+is shown; the guard still remembers the MODEL's text (its behaviour is unchanged). A blanked suggestion's
+`end` event carries `text=` (the shown text) and a note starting `EVIDENCE shown as none — …`; the
+dashboard's `suggestion_end` replaces the streamed text, so the page re-renders it and `SuggestionLog`
+writes what was shown. The log line gives the resume item INDEX and the reason, never the text. Items are
+split once per bundle per runner; cited groups are tracked per call (the `reuse` mode needs them).
+
+**Known limits (measured).** The stretch citation
+streams for ~2 s before the end event replaces it (the check needs the finished line). Matching is lexical:
+a Polish question that names its topic only with Polish words does not reach the English CV line that
+covers it, so a genuinely supporting citation can be blanked — 1 of 17
+supporting citations across the 3 + 3 replays and the two 09-26 round-1 logs (all 21 stretch citations
+there were blanked). Env-only knob (not a D36 UI setting).
 
 ## The consumption seam (D19)
 `follow_transcript(path)` tails `live_transcript_*.txt` and yields `(stamp, speaker, language, text)`, including lines

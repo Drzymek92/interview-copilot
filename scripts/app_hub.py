@@ -471,10 +471,28 @@ def run_generate_job(jd_text: str, session_id: str, role: str, company: str,
     )
     target = gen.run(args, sessions_dir=sessions_dir)
     bundle = load_bundle(session_id, sessions_dir=sessions_dir)
+    # D22 amendment (#1271): with the user's CV, draft honesty rows into the SIDECAR for the user to
+    # confirm in the view. A drafting failure never fails the job — the bundle is already written.
+    # The deterministic duration-clash rule (#2069) runs even with model drafting disabled or failing.
+    honesty = None
+    if bundle.resume.strip():
+        try:
+            sidecar = gen.draft_honesty(session_id, bundle.resume, jd_text=jd_text,
+                                        spoken_language=spoken_language, sessions_dir=sessions_dir,
+                                        use_llm=settings.HONESTY_DRAFT_ENABLED)
+            if not settings.HONESTY_DRAFT_ENABLED and not sidecar["drafts"]:
+                gen.honesty_drafts_path(session_id, sessions_dir).unlink(missing_ok=True)   # nothing to review
+            else:
+                honesty = {"drafts": len(sidecar["drafts"]), "dropped": sum(sidecar["dropped"].values())}
+                if sidecar.get("llm_error"):
+                    honesty["llm_error"] = sidecar["llm_error"]
+        except Exception as exc:          # BackendUnavailable / bad JSON after the repair / timeout
+            logger.exception("honesty drafting failed for %s", session_id)
+            honesty = {"error": str(exc) or exc.__class__.__name__}
     return {"session": session_id, "path": str(target), "role": bundle.role, "company": bundle.company,
             "plan": [s.title for s in bundle.plan], "questions": len(bundle.question_bank),
             "has_resume": bool(bundle.resume.strip()), "placeholders": list(bundle.placeholders),
-            "candidate_gender": bundle.candidate_gender}
+            "candidate_gender": bundle.candidate_gender, "honesty": honesty}
 
 
 # --------------------------------------------------------------------------
@@ -701,6 +719,46 @@ def create_hub(manager: ModeManager | None = None, jobs: Jobs | None = None,
         except HubError as exc:
             return _err(exc)
         return JSONResponse({"ok": True, "job": job.view()})
+
+    # -- honesty-boundary drafts (D22 amendment, #1271) ----------------------------------------------
+    # GET shows the sidecar; POST is the user's act — only rows they accept or edit reach bundle.json.
+    @app.get("/api/honesty/{session_id}")
+    async def honesty_drafts(session_id: str) -> JSONResponse:
+        from scripts import generate_context as gen
+
+        if not SESSION_ID_RE.match(session_id):
+            return JSONResponse({"error": "bad bundle name"}, status_code=400)
+        try:
+            sidecar = gen.read_honesty_drafts(session_id, sessions_dir=SESSIONS_DIR)
+        except (OSError, ValueError):
+            return JSONResponse({"error": "the drafts file is unreadable"}, status_code=500)
+        if sidecar is None:
+            return JSONResponse({"error": "no honesty drafts for this bundle"}, status_code=404)
+        try:
+            rows = len(load_bundle(session_id, sessions_dir=SESSIONS_DIR).honesty_boundary)
+        except (OSError, ValueError):
+            rows = None
+        return JSONResponse({"ok": True, **sidecar, "honesty_rows": rows})
+
+    @app.post("/api/honesty/{session_id}")
+    async def honesty_review(session_id: str, payload: dict) -> JSONResponse:
+        from scripts import generate_context as gen
+
+        if not SESSION_ID_RE.match(session_id) or session_id == DEFAULT_SESSION:
+            return JSONResponse({"error": "bad bundle name"}, status_code=400)
+        if set(payload) - {"decisions"}:
+            return JSONResponse({"error": "only 'decisions' is accepted"}, status_code=400)
+        running = jobs.running("generate")
+        if running is not None and running.label == session_id:
+            return JSONResponse({"error": "this bundle is still being generated"}, status_code=409)
+        try:
+            result = await asyncio.to_thread(gen.apply_honesty_review, session_id, payload.get("decisions"),
+                                             SESSIONS_DIR)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, **result})
 
     @app.get("/api/jobs/{job_id}")
     async def job_status(job_id: str) -> JSONResponse:

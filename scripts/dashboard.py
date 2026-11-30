@@ -576,12 +576,16 @@ class DashboardState:
             self.suggestion.text += text
             return {"kind": "suggestion_token", "id": sid, "text": text}
 
-    def suggestion_end(self, sid: int, status: str, note: str) -> dict | None:
+    def suggestion_end(self, sid: int, status: str, note: str, text: str | None = None) -> dict | None:
+        """`text`, when given, replaces the streamed text — the #1292 EVIDENCE post-check shows a
+        stretch citation as "none". The full-suggestion event makes the page re-render it."""
         with self._lock:
             if self.suggestion is None or self.suggestion.id != sid:
                 return None
             self.suggestion.status = status
             self.suggestion.note = note
+            if text is not None:
+                self.suggestion.text = text
             return {"kind": "suggestion", "suggestion": asdict(self.suggestion)}
 
     # -- D30 training mode (written by the TrainingController) -------------
@@ -827,11 +831,15 @@ def make_sink(state: DashboardState, bus: EventBus,
                 if out:
                     bus.publish(out)
             elif phase == "end":
+                shown = event.get("text")
                 out = state.suggestion_end(sid, str(event.get("status", "complete")),
-                                           str(event.get("note", "")))
+                                           str(event.get("note", "")),
+                                           str(shown) if shown is not None else None)
                 if out:
                     bus.publish(out)
-                    if suggestion_log is not None and out["suggestion"].get("status") == "complete":
+                    # #2058: a flagged `repeat` stays on screen, so it is logged too; a `replaced`
+                    # draft (regenerated away) is not.
+                    if suggestion_log is not None and out["suggestion"].get("status") in ("complete", "repeat"):
                         suggestion_log.write(out["suggestion"])
 
     return sink

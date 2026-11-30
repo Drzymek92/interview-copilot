@@ -903,11 +903,57 @@ def test_empty_honesty_boundary_gets_the_generic_rule():
     assert EMPTY_HONESTY_RULE in system and "Never inflate" in system
 
 
-def test_recorded_honesty_rows_replace_the_generic_rule():
-    from scripts.reasoning import ContextBundle, EMPTY_HONESTY_RULE, HonestyClaim, build_messages
-    b = ContextBundle(session_id="s", role="r", company="", spoken_language="pl", suggestion_language="match",
-                      job_description="", company_brief="", resume="", answer_bank=[], plan=[],
-                      honesty_boundary=[HonestyClaim(claim="shipped Qdrant", truth="never used Qdrant")],
-                      placeholders=[], source_dir=Path("."))
-    system, _ = build_messages(b, "Qdrant?")
-    assert EMPTY_HONESTY_RULE not in system and "never used Qdrant" in system
+def _honesty_bundle(rows):
+    from scripts.reasoning import ContextBundle
+    return ContextBundle(session_id="s", role="r", company="", spoken_language="pl", suggestion_language="match",
+                         job_description="", company_brief="", resume="", answer_bank=[], plan=[],
+                         honesty_boundary=rows, placeholders=[], source_dir=Path("."))
+
+
+# sha256 of EMPTY_HONESTY_RULE before #2069. The no-rows prompt must not move by one byte.
+_PRE_2069_EMPTY_RULE_SHA256 = "d01c061b176594c53b0106964c33a24dcd4cc58574a4c8e8e75a20be5e29f240"
+
+
+def test_no_rows_honesty_slot_is_byte_identical_to_pre_2069():
+    """#2069: refactoring the generic rule into one source must leave a no-rows bundle's prompt unchanged —
+    the rule text is the pre-#2069 bytes, and the slot holds exactly that rule and nothing else."""
+    import hashlib
+    assert hashlib.sha256(reasoning.EMPTY_HONESTY_RULE.encode("utf-8")).hexdigest() == _PRE_2069_EMPTY_RULE_SHA256
+    bare = _honesty_bundle([])
+    assert reasoning.honesty_block(bare) == reasoning.EMPTY_HONESTY_RULE
+    system, _ = reasoning.build_messages(bare, "Ile lat pracuje Pan z LLM?")
+    assert reasoning.UNLISTED_HONESTY_RULE not in system
+    assert reasoning.CONFLICTING_DOCUMENTS_BULLET not in system
+    assert reasoning.FALSE_PREMISE_BULLET not in system
+    assert system.count("CANDIDATE RESUME and PREPARED ANSWERS below are the ONLY evidence") == 1
+
+
+def test_recorded_honesty_rows_keep_the_generic_rule_for_unlisted_topics():
+    """#2069: rows no longer REPLACE the generic rule — they come first, then the same rule scoped to every
+    topic they do not list (a partial drafted row set otherwise left 'two years' unguarded)."""
+    from scripts.reasoning import HonestyClaim
+    b = _honesty_bundle([HonestyClaim(claim="shipped Qdrant", truth="never used Qdrant")])
+    system, _ = reasoning.build_messages(b, "Qdrant?")
+    assert reasoning.EMPTY_HONESTY_RULE not in system                      # the unscoped header is gone
+    assert "No specific claims are recorded" not in system
+    rows_at = system.index("never used Qdrant")
+    scoped_at = system.index(reasoning.UNLISTED_HONESTY_RULE)
+    assert system.index("=== HONESTY BOUNDARY") < rows_at < scoped_at < system.index("=== ROLE ===")
+    assert "where a listed line above covers a claim, that line wins" in system   # rows keep top priority
+    assert reasoning.CONFLICTING_DOCUMENTS_BULLET in system
+    assert reasoning.FALSE_PREMISE_BULLET in system
+
+
+def test_generic_honesty_rule_has_one_source():
+    """Both renderings are built from the same bullets, so they cannot drift: each bullet appears verbatim
+    and in order in both; the scoped one adds only its header, the conflicting-documents line and the
+    false-premise line (rows-present only, so the no-rows bytes stay frozen)."""
+    empty, scoped = reasoning.EMPTY_HONESTY_RULE, reasoning.UNLISTED_HONESTY_RULE
+    generic = list(reasoning._GENERIC_HONESTY_BULLETS)
+    assert empty.split("\n")[1:] == generic
+    scoped_lines = scoped.split("\n")[1:]
+    assert [line for line in scoped_lines if line in generic] == generic
+    extra = [line for line in scoped_lines if line not in generic]
+    assert extra == [reasoning.CONFLICTING_DOCUMENTS_BULLET, reasoning.FALSE_PREMISE_BULLET]
+    assert "more conservative DATED fact" in reasoning.CONFLICTING_DOCUMENTS_BULLET
+    assert "Never accept the premise" in reasoning.FALSE_PREMISE_BULLET

@@ -456,6 +456,160 @@ def test_generate_page_has_the_optional_gender_select(env):
     assert 'candidate_gender: el("gender").value' in html
 
 
+# -- D22 amendment (#1271): honesty-boundary drafts are reviewed in the Generate view ---------------
+HB_DRAFTS = [
+    {"id": "h1", "claim": "two years of LLM work", "truth": "Since 2025.", "cv_evidence": "In 2025", "status": "pending"},
+    {"id": "h2", "claim": "solo RAG build", "truth": "Team of three.", "cv_evidence": "none in CV", "status": "pending"},
+    {"id": "h3", "claim": "fluent English", "truth": "B2.", "cv_evidence": "English B2", "status": "pending"},
+]
+
+
+def _sidecar(env, sid: str = "acme_20260926") -> Path:
+    from scripts import generate_context as gen
+    path = env["sessions"] / sid / gen.HONESTY_DRAFTS_FILE
+    path.write_text(json.dumps({"schema": 1, "session_id": sid, "dropped": {"evidence_not_in_cv": 2},
+                                "drafts": HB_DRAFTS}), encoding="utf-8")
+    return path
+
+
+def test_honesty_drafts_get_needs_a_sidecar_and_a_good_name(env):
+    c = env["client"]
+    assert c.get("/api/honesty/acme_20260926").status_code == 404
+    assert c.get("/api/honesty/bad.name").status_code == 400
+    _sidecar(env)
+    data = c.get("/api/honesty/acme_20260926").json()
+    assert [d["id"] for d in data["drafts"]] == ["h1", "h2", "h3"] and data["honesty_rows"] == 0
+    assert data["dropped"] == {"evidence_not_in_cv": 2}
+
+
+def test_honesty_write_lands_only_the_confirmed_rows(env):
+    c = env["client"]
+    _sidecar(env)
+    r = c.post("/api/honesty/acme_20260926", json={"decisions": [
+        {"id": "h1", "action": "accept"},
+        {"id": "h2", "action": "edit", "claim": "building the RAG assistant alone", "truth": "A team of three."},
+        {"id": "h3", "action": "reject"}]})
+    assert r.status_code == 200 and r.json()["written"] == 2
+    raw = json.loads((env["sessions"] / "acme_20260926" / "bundle.json").read_text())
+    assert raw["honesty_boundary"] == [{"claim": "two years of LLM work", "truth": "Since 2025."},
+                                       {"claim": "building the RAG assistant alone", "truth": "A team of three."}]
+    data = c.get("/api/honesty/acme_20260926").json()
+    assert [d["status"] for d in data["drafts"]] == ["accepted", "edited", "rejected"] and data["honesty_rows"] == 2
+
+
+@pytest.mark.parametrize("body", [
+    {"decisions": "accept all"}, {"decisions": []}, {},
+    {"decisions": [{"id": "h7", "action": "accept"}]},
+    {"decisions": [{"id": "h1", "action": "approve"}]},
+    {"decisions": [{"id": "h1", "action": "edit", "claim": "", "truth": "x"}]},
+    {"decisions": [{"id": "h1", "action": "accept"}], "accept_all": True},
+])
+def test_honesty_write_refuses_malformed_input(env, body):
+    path = _sidecar(env)
+    bundle = env["sessions"] / "acme_20260926" / "bundle.json"
+    before, side_before = bundle.read_bytes(), path.read_bytes()
+    r = env["client"].post("/api/honesty/acme_20260926", json=body)
+    assert r.status_code == 400 and r.json()["error"]
+    assert bundle.read_bytes() == before and path.read_bytes() == side_before
+
+
+def test_honesty_write_refuses_non_objects_bad_names_and_missing_drafts(env):
+    c = env["client"]
+    assert c.post("/api/honesty/acme_20260926", json=[{"id": "h1", "action": "accept"}]).status_code == 422
+    assert c.post("/api/honesty/acme_20260926", json={"decisions": [{"id": "h1", "action": "accept"}]}).status_code == 404
+    assert c.post("/api/honesty/..%2Facme", json={"decisions": []}).status_code in (400, 404)
+    assert c.post(f"/api/honesty/{hub.DEFAULT_SESSION}", json={"decisions": []}).status_code == 400
+
+
+def test_run_generate_job_with_a_cv_drafts_into_the_sidecar_only(tmp_path, monkeypatch):
+    from scripts import generate_context as gen
+    from scripts.llm_client import LlmReply
+    cv = "Company X — Software Engineer, 2022 → present. In 2025 moved to the platform team. English B2."
+    monkeypatch.setattr(gen, "generate_sections", lambda *a, **k: {"plan": [], "question_bank": []})
+    rows = {"rows": [{"claim": "two years of LLM work", "truth": "Since 2025.", "cv_evidence": "In 2025 moved"},
+                     {"claim": "C2 English", "truth": "B2.", "cv_evidence": "English C2"}]}       # fabricated
+    monkeypatch.setattr(gen, "llm_call", lambda *a, **k: LlmReply(text=json.dumps(rows), backend="local", model="m",
+                                                                  latency_seconds=0.0, prompt_tokens=1, completion_tokens=1))
+    monkeypatch.setattr(reasoning, "SESSIONS_DIR", tmp_path)
+    res = hub.run_generate_job("x" * 200, "cv_hb", "", "", "pl", sessions_dir=tmp_path, cv_text=cv)
+    assert res["honesty"] == {"drafts": 1, "dropped": 1}
+    assert "honesty_boundary" in res["placeholders"]                       # nothing written to the bundle
+    assert len(gen.read_honesty_drafts("cv_hb", tmp_path)["drafts"]) == 1
+
+
+def test_run_generate_job_without_a_cv_has_no_drafts_and_a_failed_draft_keeps_the_bundle(tmp_path, monkeypatch):
+    from scripts import generate_context as gen
+    monkeypatch.setattr(gen, "generate_sections", lambda *a, **k: {"plan": [], "question_bank": []})
+    monkeypatch.setattr(reasoning, "SESSIONS_DIR", tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError("no model call without a CV")
+
+    monkeypatch.setattr(gen, "llm_call", boom)
+    res = hub.run_generate_job("x" * 200, "nocv_hb", "", "", "pl", sessions_dir=tmp_path)
+    assert res["honesty"] is None and gen.read_honesty_drafts("nocv_hb", tmp_path) is None
+    monkeypatch.setattr(gen, "draft_honesty", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad JSON")))
+    res = hub.run_generate_job("x" * 200, "cv_fail", "", "", "pl", sessions_dir=tmp_path, cv_text="My CV text")
+    assert res["honesty"] == {"error": "bad JSON"} and res["has_resume"] is True
+
+
+RULE_CV = ("**Acme — Engineer, 2019-03 → present**\nPython services.\n"
+           "In 2025 started building LLM retrieval features.\n\n# Cover letter\nI have ten years of LLM work.")
+# (ten years, not three: the hub job reads the CV against today's date, so the clash must outlast the calendar)
+
+
+def test_run_generate_job_keeps_rule_drafts_when_model_drafting_fails_or_is_disabled(tmp_path, monkeypatch):
+    from scripts import generate_context as gen
+    monkeypatch.setattr(gen, "generate_sections", lambda *a, **k: {"plan": [], "question_bank": []})
+    monkeypatch.setattr(reasoning, "SESSIONS_DIR", tmp_path)
+
+    def boom(*a, **k):
+        raise ValueError("model down")
+
+    monkeypatch.setattr(gen, "llm_call", boom)
+    res = hub.run_generate_job("x" * 200, "rule_hb", "", "", "pl", sessions_dir=tmp_path, cv_text=RULE_CV)
+    assert res["honesty"] == {"drafts": 1, "dropped": 0, "llm_error": "model down"}
+    assert [d["source"] for d in gen.read_honesty_drafts("rule_hb", tmp_path)["drafts"]] == ["rule"]
+    assert "honesty_boundary" in res["placeholders"]                       # still nothing in the bundle
+
+    def no_call(*a, **k):
+        raise AssertionError("HONESTY_DRAFT_ENABLED=0 → no model call")
+
+    monkeypatch.setattr(gen, "llm_call", no_call)
+    monkeypatch.setattr(settings, "HONESTY_DRAFT_ENABLED", False)
+    res = hub.run_generate_job("x" * 200, "rule_off", "", "", "pl", sessions_dir=tmp_path, cv_text=RULE_CV)
+    assert res["honesty"] == {"drafts": 1, "dropped": 0}
+    res = hub.run_generate_job("x" * 200, "plain_off", "", "", "pl", sessions_dir=tmp_path, cv_text="Python, SQL.")
+    assert res["honesty"] is None and gen.read_honesty_drafts("plain_off", tmp_path) is None
+
+
+def test_honesty_api_returns_each_drafts_source(env):
+    from scripts import generate_context as gen
+    path = env["sessions"] / "acme_20260926" / gen.HONESTY_DRAFTS_FILE
+    drafts = [dict(HB_DRAFTS[0], source="rule", rule="duration_clash"), dict(HB_DRAFTS[2], source="llm")]
+    path.write_text(json.dumps({"schema": 1, "session_id": "acme_20260926", "dropped": {}, "drafts": drafts}),
+                    encoding="utf-8")
+    c = env["client"]
+    assert [d["source"] for d in c.get("/api/honesty/acme_20260926").json()["drafts"]] == ["rule", "llm"]
+    r = c.post("/api/honesty/acme_20260926", json={"decisions": [{"id": "h1", "action": "accept"}]})
+    assert r.status_code == 200
+    assert [d["source"] for d in c.get("/api/honesty/acme_20260926").json()["drafts"]] == ["rule", "llm"]
+
+
+def test_generate_page_labels_rule_drafts(env):
+    html = env["client"].get("/generate").text
+    assert 'd.source === "rule"' in html and "found by the date check on your CV" in html
+    assert "res.honesty.llm_error" in html
+
+
+def test_generate_page_has_the_honesty_review_panel(env):
+    html = env["client"].get("/generate").text
+    assert "renderHonesty" in html and '"/api/honesty/"' in html and "Write confirmed rows to the bundle" in html
+    assert '["accept", "Accept"], ["edit", "Edit"], ["reject", "Reject"]' in html
+    assert "if (res.honesty" in html                                       # no CV → no panel
+    assert "innerHTML" not in html                                          # textContent only
+
+
 def test_socket_closed_by_the_client_is_not_logged_as_an_error(env, caplog):
     """e2e round 1: closing a tab mid-stream raised RuntimeError('... close message has been sent') and was
     logged with a traceback. It is a normal disconnect."""

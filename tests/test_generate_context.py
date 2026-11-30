@@ -368,3 +368,249 @@ def test_signals_shared_by_several_steps_are_dropped():
     plan = _normalize_plan([{"title": "A", "done_signals": ["projekt", "rozwiązanie"]},
                             {"title": "B", "done_signals": ["rag", "rozwiązanie"]}])
     assert [s["done_signals"] for s in plan] == [["projekt"], ["rag"]]
+
+
+# --------------------------------------------------------------------------
+# 6. Honesty-boundary drafts (D22 amendment 2026-11-28, #1271) — synthetic CV, no model
+# --------------------------------------------------------------------------
+SYN_CV = (
+    "# CV — Test Persona (synthetic)\n\n"
+    "**Firma Z — Data Analyst, 2023-03 → present**\n"
+    "SQL dashboards and Python\nscripts for the finance team.\n\n"
+    "Skills: Python, SQL, English C1, hobby projects with LangChain."
+)
+SYN_ROWS = [
+    {"claim": "three years of production Python", "truth": "Python scripts for a finance team since 2023.",
+     "cv_evidence": "sql dashboards and PYTHON scripts"},          # case + a line break → still verbatim
+    {"claim": "shipping an LLM feature to users", "truth": "Only hobby projects with LangChain.",
+     "cv_evidence": "hobby projects with LangChain"},
+    {"claim": "deploying models on Kubernetes", "truth": "Not in my CV — say so.",
+     "cv_evidence": "none in CV"},
+    {"claim": "leading an ML team", "truth": "I led a team of five ML engineers.",
+     "cv_evidence": "Led a team of five ML engineers at Firma Z"},  # FABRICATED span → dropped
+]
+
+
+def _cv_bundle(tmp_path: Path, monkeypatch, session: str = "hb_test") -> Path:
+    """A generated bundle WITH the synthetic CV (resume real, honesty_boundary a placeholder)."""
+    monkeypatch.setattr(gc, "llm_call", _fixed_reply(GOOD_SECTIONS))
+    return gc.run(_args(tmp_path, session=session, cv=SYN_CV), sessions_dir=tmp_path)
+
+
+def _draft(tmp_path: Path, monkeypatch, session: str = "hb_test", rows=None) -> dict:
+    monkeypatch.setattr(gc, "llm_call", _fixed_reply({"rows": SYN_ROWS if rows is None else rows}))
+    return gc.draft_honesty(session, SYN_CV, backend="local", sessions_dir=tmp_path)
+
+
+def test_guard_keeps_real_spans_and_none_and_drops_a_fabricated_span():
+    kept, dropped = gc.guard_drafts(SYN_ROWS, SYN_CV, max_rows=8)
+    assert [d["claim"] for d in kept] == [r["claim"] for r in SYN_ROWS[:3]]
+    assert kept[2]["cv_evidence"] == gc.HONESTY_NONE
+    assert all(d["status"] == "pending" for d in kept) and [d["id"] for d in kept] == ["h1", "h2", "h3"]
+    assert dropped["evidence_not_in_cv"] == 1 and sum(dropped.values()) == 1
+
+
+def test_guard_drops_malformed_duplicates_trivial_spans_and_caps_the_count():
+    rows = [
+        {"claim": "a", "truth": "b", "cv_evidence": "Python"},
+        {"claim": "A", "truth": "dup claim", "cv_evidence": "SQL"},              # duplicate claim (case-folded)
+        {"claim": "no truth", "cv_evidence": "SQL"},                              # malformed
+        {"claim": "x", "truth": "y", "cv_evidence": 42},                          # malformed (non-string)
+        {"claim": "tiny", "truth": "t", "cv_evidence": "y"},                      # 1 char proves nothing
+        "junk",                                                                   # malformed
+        {"claim": "c", "truth": "d", "cv_evidence": "“English C1”"},              # quotes stripped → verbatim
+        {"claim": "e", "truth": "f", "cv_evidence": "None in CV."},
+    ]
+    kept, dropped = gc.guard_drafts(rows, SYN_CV, max_rows=2)
+    assert [d["claim"] for d in kept] == ["a", "c"]
+    assert kept[1]["cv_evidence"] == "English C1"
+    assert dropped == {"malformed": 3, "evidence_not_in_cv": 1, "duplicate": 1, "over_cap": 1}
+
+
+def test_guard_ignores_markdown_emphasis_on_both_sides_but_still_drops_fabrication():
+    # #2069 Part B (W2 smoke): a genuine span quoted without the CV's `**` was dropped as fabricated.
+    rows = [
+        {"claim": "a", "truth": "t",                                                       # spans the CV's `**`
+         "cv_evidence": "Firma Z — Data Analyst, 2023-03 → present SQL dashboards"},
+        {"claim": "b", "truth": "t", "cv_evidence": "*SQL dashboards* and Python"},       # emphasis only in the quote
+        {"claim": "c", "truth": "t", "cv_evidence": "“**English C1**”"},                  # quotes + emphasis
+        {"claim": "d", "truth": "t", "cv_evidence": "**Firma Z — Lead Data Scientist**"},  # FABRICATED → dropped
+        {"claim": "e", "truth": "t", "cv_evidence": "none in CV"},
+        {"claim": "f", "truth": "t", "cv_evidence": "**"},                                 # empty once stripped
+    ]
+    kept, dropped = gc.guard_drafts(rows, SYN_CV, max_rows=8)
+    assert [d["claim"] for d in kept] == ["a", "b", "c", "e"]
+    assert kept[0]["cv_evidence"] == rows[0]["cv_evidence"]                         # the model's span, as given
+    assert kept[3]["cv_evidence"] == gc.HONESTY_NONE
+    assert dropped["evidence_not_in_cv"] == 2 and sum(dropped.values()) == 2
+    assert gc.evidence_status("my_project repo", "Built my_project repo alone") == "verbatim"  # `_` both sides
+    assert gc.evidence_status("Led a team of five", SYN_CV) == "fabricated"
+
+
+def test_drafts_go_to_the_sidecar_and_never_touch_bundle_json(tmp_path, monkeypatch):
+    target = _cv_bundle(tmp_path, monkeypatch)
+    before = target.read_bytes()
+    sidecar = _draft(tmp_path, monkeypatch)
+    assert target.read_bytes() == before                                   # bundle.json byte-identical
+    on_disk = json.loads(gc.honesty_drafts_path("hb_test", tmp_path).read_text(encoding="utf-8"))
+    assert on_disk == sidecar and len(on_disk["drafts"]) == 3 and on_disk["dropped"]["evidence_not_in_cv"] == 1
+    bundle = reasoning.load_bundle("hb_test", sessions_dir=tmp_path)
+    assert bundle.honesty_boundary == [] and "honesty_boundary" in bundle.placeholders
+    # Unconfirmed drafts never reach the suggestion prompt: the generic rule stands in.
+    system, _ = reasoning.build_messages(bundle, "Czy wdrażałeś modele na Kubernetes?")
+    assert reasoning.EMPTY_HONESTY_RULE in system
+    assert not any(r["claim"] in system for r in SYN_ROWS)
+
+
+def test_load_bundle_ignores_the_sidecar_even_a_corrupt_one(tmp_path, monkeypatch):
+    _cv_bundle(tmp_path, monkeypatch)
+    gc.honesty_drafts_path("hb_test", tmp_path).write_text("{not json", encoding="utf-8")
+    bundle = reasoning.load_bundle("hb_test", sessions_dir=tmp_path)
+    assert bundle.honesty_boundary == [] and bundle.resume.startswith("# CV — Test Persona")
+
+
+def test_no_cv_means_no_drafts(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gc, "llm_call", lambda *a, **k: calls.append(1))
+    with pytest.raises(ValueError, match="need your CV"):
+        gc.draft_honesty_rows("a JD", "   ", backend="local", model=None)
+    assert calls == []
+    # --draft-honesty on a bundle generated without a CV, and no --cv: refused, no sidecar written.
+    monkeypatch.setattr(gc, "llm_call", _fixed_reply(GOOD_SECTIONS))
+    gc.run(_args(tmp_path, session="nocv_hb"), sessions_dir=tmp_path)
+    monkeypatch.setattr(gc, "llm_call", lambda *a, **k: calls.append(1))
+    args = argparse.Namespace(session="nocv_hb", cv="", backend="local", model=None)
+    with pytest.raises(ValueError, match="needs your CV"):
+        gc.run_draft_only(args, sessions_dir=tmp_path)
+    assert calls == [] and not gc.honesty_drafts_path("nocv_hb", tmp_path).exists()
+
+
+def test_draft_only_falls_back_to_the_bundles_verbatim_cv(tmp_path, monkeypatch):
+    _cv_bundle(tmp_path, monkeypatch)
+    monkeypatch.setattr(gc, "llm_call", _fixed_reply({"rows": SYN_ROWS}))
+    sidecar = gc.run_draft_only(argparse.Namespace(session="hb_test", cv="", backend="local", model=None),
+                                sessions_dir=tmp_path)
+    assert len(sidecar["drafts"]) == 3
+
+
+def test_accept_writes_only_confirmed_rows_edited_text_wins_rejected_absent(tmp_path, monkeypatch):
+    target = _cv_bundle(tmp_path, monkeypatch)
+    _draft(tmp_path, monkeypatch, rows=SYN_ROWS[:3] + [
+        {"claim": "fluent German", "truth": "No German in my CV.", "cv_evidence": "none in CV"}])
+    res = gc.apply_honesty_review("hb_test", [
+        {"id": "h1", "action": "accept"},
+        {"id": "h2", "action": "edit", "claim": "LLM features in production", "truth": "Hobby LangChain only."},
+        {"id": "h3", "action": "reject"},
+    ], sessions_dir=tmp_path)                                               # h4 left undecided
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    assert raw["honesty_boundary"] == [
+        {"claim": SYN_ROWS[0]["claim"], "truth": SYN_ROWS[0]["truth"]},
+        {"claim": "LLM features in production", "truth": "Hobby LangChain only."},
+    ]
+    assert res["written"] == 2 and res["counts"] == {"pending": 1, "accepted": 1, "edited": 1, "rejected": 1}
+    statuses = {d["id"]: d["status"] for d in gc.read_honesty_drafts("hb_test", tmp_path)["drafts"]}
+    assert statuses == {"h1": "accepted", "h2": "edited", "h3": "rejected", "h4": "pending"}
+    bundle = reasoning.load_bundle("hb_test", sessions_dir=tmp_path)
+    assert "honesty_boundary" not in bundle.placeholders and len(bundle.honesty_boundary) == 2
+    system, _ = reasoning.build_messages(bundle, "Czy znasz niemiecki?")
+    assert "Hobby LangChain only." in system and SYN_ROWS[1]["truth"] not in system   # edited text wins
+    assert "fluent German" not in system and SYN_ROWS[2]["claim"] not in system        # pending / rejected absent
+    assert reasoning.EMPTY_HONESTY_RULE not in system
+
+
+def test_rewriting_after_a_changed_decision_is_idempotent_and_keeps_hand_written_rows(tmp_path, monkeypatch):
+    target = _cv_bundle(tmp_path, monkeypatch)
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    raw["honesty_boundary"] = [{"claim": "hand-written claim", "truth": "hand-written truth"}]
+    target.write_text(json.dumps(raw), encoding="utf-8")
+    _draft(tmp_path, monkeypatch)
+    gc.apply_honesty_review("hb_test", [{"id": "h1", "action": "accept"}, {"id": "h2", "action": "accept"}],
+                            sessions_dir=tmp_path)
+    gc.apply_honesty_review("hb_test", [{"id": "h1", "action": "reject"}, {"id": "h2", "action": "accept"}],
+                            sessions_dir=tmp_path)
+    claims = [r["claim"] for r in json.loads(target.read_text(encoding="utf-8"))["honesty_boundary"]]
+    assert claims == ["hand-written claim", SYN_ROWS[1]["claim"]]
+
+
+def test_rejecting_everything_keeps_the_placeholder_marker(tmp_path, monkeypatch):
+    target = _cv_bundle(tmp_path, monkeypatch)
+    _draft(tmp_path, monkeypatch)
+    gc.apply_honesty_review("hb_test", [{"id": "h1", "action": "reject"}], sessions_dir=tmp_path)
+    assert json.loads(target.read_text(encoding="utf-8"))["honesty_boundary"] == gc.PLACEHOLDER
+
+
+@pytest.mark.parametrize("decisions", [
+    "accept all", [], [{"id": "h9", "action": "accept"}], [{"id": "h1", "action": "keep"}],
+    [{"id": "h1", "action": "accept"}, {"id": "h1", "action": "reject"}],
+    [{"id": "h1", "action": "edit", "claim": "x", "truth": "  "}],
+    [{"id": "h1", "action": "edit", "claim": "x" * 501, "truth": "y"}],
+    [{"id": "h1", "action": "accept", "truth": "a quietly changed truth"}],
+    ["h1"],
+])
+def test_malformed_review_input_is_refused_whole(tmp_path, monkeypatch, decisions):
+    target = _cv_bundle(tmp_path, monkeypatch)
+    _draft(tmp_path, monkeypatch)
+    before, side_before = target.read_bytes(), gc.honesty_drafts_path("hb_test", tmp_path).read_bytes()
+    with pytest.raises(ValueError):
+        gc.apply_honesty_review("hb_test", decisions, sessions_dir=tmp_path)
+    assert target.read_bytes() == before
+    assert gc.honesty_drafts_path("hb_test", tmp_path).read_bytes() == side_before
+
+
+def test_review_without_a_sidecar_is_not_found(tmp_path, monkeypatch):
+    _cv_bundle(tmp_path, monkeypatch)
+    with pytest.raises(FileNotFoundError):
+        gc.apply_honesty_review("hb_test", [{"id": "h1", "action": "accept"}], sessions_dir=tmp_path)
+
+
+def test_cli_review_path_is_one_decision_per_row_with_no_accept_all(tmp_path, monkeypatch):
+    target = _cv_bundle(tmp_path, monkeypatch)
+    _draft(tmp_path, monkeypatch)
+    answers = iter(["x", "a", "e", "edited claim", "", "s"])        # bad key re-asks; edit keeps blank truth
+    res = gc.review_honesty_interactive("hb_test", tmp_path, ask=lambda _p: next(answers), say=lambda *_: None)
+    rows = json.loads(target.read_text(encoding="utf-8"))["honesty_boundary"]
+    assert rows == [{"claim": SYN_ROWS[0]["claim"], "truth": SYN_ROWS[0]["truth"]},
+                    {"claim": "edited claim", "truth": SYN_ROWS[1]["truth"]}]
+    assert res["counts"]["pending"] == 1                                 # skipped row not written
+
+
+def test_combined_run_drafts_after_generating_and_regenerating_drops_a_stale_sidecar(tmp_path, monkeypatch):
+    replies = _scripted_replies(json.dumps(GOOD_SECTIONS), json.dumps({"rows": SYN_ROWS}))
+    monkeypatch.setattr(gc, "llm_call", replies)
+    gc.run(_args(tmp_path, session="both", cv=SYN_CV, draft_honesty=True), sessions_dir=tmp_path)
+    assert replies.calls == 2 and len(gc.read_honesty_drafts("both", tmp_path)["drafts"]) == 3
+    assert reasoning.load_bundle("both", sessions_dir=tmp_path).honesty_boundary == []
+    monkeypatch.setattr(gc, "llm_call", _fixed_reply(GOOD_SECTIONS))
+    gc.run(_args(tmp_path, session="both", cv=SYN_CV), sessions_dir=tmp_path)    # regenerated, no drafting
+    assert not gc.honesty_drafts_path("both", tmp_path).exists()
+
+
+def test_honesty_prompt_contract():
+    seen = {}
+
+    def fake(prompt, system=None, **kwargs):
+        seen.update(prompt=prompt, system=system, max_tokens=kwargs.get("max_tokens"))
+        return _reply(json.dumps({"rows": []}))
+
+    import scripts.generate_context as mod
+    orig = mod.llm_call
+    mod.llm_call = fake
+    try:
+        gc.draft_honesty_rows("THE JD TEXT", SYN_CV, backend="local", model=None, spoken_language="pl", max_rows=5)
+    finally:
+        mod.llm_call = orig
+    assert "At most 5 rows" in seen["system"] and "{max_rows}" not in seen["system"]
+    assert '"none in CV"' in seen["system"] and "in English" in seen["system"] and "DATA" in seen["system"]
+    assert "=== JOB DESCRIPTION (data) ===\nTHE JD TEXT" in seen["prompt"] and "Firma Z" in seen["prompt"]
+    assert "Polish" in seen["prompt"] and seen["max_tokens"] == gc.settings.HONESTY_DRAFT_MAX_TOKENS
+
+
+def test_cli_draft_honesty_parses_without_jd_and_generation_still_needs_it(monkeypatch):
+    args = gc.build_parser().parse_args(["--session", "acme", "--draft-honesty", "--cv", "cv.pdf"])
+    assert args.draft_honesty and args.jd == "" and not args.review_honesty
+    monkeypatch.setattr(sys, "argv", ["generate_context.py", "--session", "acme"])
+    with pytest.raises(SystemExit):
+        gc.main()
+    monkeypatch.setattr(sys, "argv", ["generate_context.py", "--session", "acme", "--jd", "x", "--draft-honesty"])
+    with pytest.raises(SystemExit):                                       # generating + drafting needs --cv
+        gc.main()

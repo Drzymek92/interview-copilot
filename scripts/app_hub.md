@@ -21,7 +21,7 @@ python scripts/app_hub.py --open-path "/call?session=example_ai_engineer"   # op
 | `/call` | `call.html` | setup (bundle + checklist) → live: suggestion (hero POINT) · transcript · optional plan rail; Start listening / suggestions / answers switches; End call → "Review it" link |
 | `/train` | `train.html` | setup → one question card + live answer → Next / Finish → scorecard |
 | `/review` | `review.html` | captured interviews + reports → grade one (job) or read a report (`?qa=` / `?report=` deep links) |
-| `/generate` | `generate.html` | bundle name → JD → your CV (paste or PDF/.txt/.md via `/api/extract`) → company/role → job → bundle summary + "Practise with it" / "Use it for a call" |
+| `/generate` | `generate.html` | bundle name → JD → your CV (paste or PDF/.txt/.md via `/api/extract`) → company/role → job → bundle summary + "Practise with it" / "Use it for a call" + (with a CV) the honesty-draft accept/edit/reject panel |
 | `/settings` | `settings.html` | every D36 knob grouped, with provenance badges + reset |
 
 Shared: `app.css` (tokens copied from `dashboard_ui.html`; `[hidden] { display:none !important }` is
@@ -63,6 +63,29 @@ bundle's `resume` by `generate_context.run(cv=...)`, and an optional `candidate_
 (`feminine`/`masculine`, blank = unset, anything else → 400) written as `candidate.grammatical_gender`
 (#2039; the Generate view's "Your grammatical gender" select).
 
+## Honesty-boundary drafts in the Generate view (D22 amendment, #1271)
+
+With a CV (`HONESTY_DRAFT_ENABLED`, default on, gates only the model half), `run_generate_job` calls `generate_context.draft_honesty`
+after writing the bundle — drafts go to `<session>/honesty_drafts.json`, never `bundle.json` — and returns
+`honesty: {drafts, dropped}` (or `{error}`: a failed draft never fails the job; `null` without a CV → no panel).
+The view then renders a panel from **`GET /api/honesty/<session>`** (sidecar + the bundle's current row count):
+one row per draft with editable-on-Edit claim/truth, the CV quote (or "Your CV says nothing about this"), and
+Accept / Edit / Reject radios (none preselected = undecided). **"Write confirmed rows to the bundle"** →
+**`POST /api/honesty/<session>` `{decisions: [{id, action[, claim, truth]}]}`** → `apply_honesty_review`
+(only accepted/edited rows are written; temp-then-rename). Refused: a bad/default bundle name (400), any key
+besides `decisions` (400, so no `accept_all`), malformed decisions (400, nothing written), no sidecar (404), a
+non-object body (422), a generate job still running for that bundle (409). All draft text is painted via
+`textContent`.
+
+**Rule drafts (#2069 Part B):** `draft_honesty` also runs the deterministic duration-clash rule
+(`scripts/honesty_rules.py`; see `generate_context.md`). Every draft in the GET payload carries `source`
+(`"llm"` / `"rule"`; absent on an old sidecar = model); a rule draft also has `rule` and `rule_detail`
+(incl. `claim_sentence`, shown under its CV quote). The job's `honesty` gains `llm_error` when the model
+call failed but rule drafts were written (the view shows a warning above the panel). With
+`HONESTY_DRAFT_ENABLED=0` the job still runs the rule (no model call) and returns `honesty: null` when it
+finds nothing. Each row shows a small source label ("found by the date check on your CV" / "drafted by
+the model").
+
 ## Input guards (SI1 — nothing here takes a path)
 
 `SESSION_ID_RE` (letters/digits/`_`/`-`, ≤64, no dots/slashes) · `QA_NAME_RE` · `REPORT_NAME_RE` · `/static/`
@@ -75,6 +98,9 @@ whitelist of two files · JD 80–60 000 chars · spoken language pl|en · exist
 simulated by flipping `controller.transcription_on`; jobs run injected callables). For a visual check, a small
 harness can wrap `create_hub()`, open a call and push a past transcript through `dashboard.make_sink(state, bus)`
 plus canned `suggestion` events — no recorder, no GPU (this is how session 23 verified every view).
+#1271 used the same idea for the honesty panel: `create_hub()` with `run_generate_job` replaced by an instant
+fake whose result points at a copied bundle that already has a sidecar; the form submit renders the real panel
+from the real endpoints, and a Write lands in the real (copied) `bundle.json`.
 
 ## Gotchas
 

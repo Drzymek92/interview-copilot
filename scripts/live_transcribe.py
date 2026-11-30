@@ -884,6 +884,7 @@ def run_loop(args: argparse.Namespace) -> int:
 
     # --- resolve inputs -------------------------------------------------
     wav_input: np.ndarray | None = None
+    mic_input: np.ndarray | None = None
     remote_name = mic_name = None
     mic_only = getattr(args, "mic_only", False)
     if args.from_wav:
@@ -891,6 +892,15 @@ def run_loop(args: argparse.Namespace) -> int:
 
         wav_input = decode_audio(args.from_wav, sampling_rate=settings.SAMPLE_RATE)
         remote_name = f"file:{Path(args.from_wav).name}"
+        # #2057: a two-stream replay — the second file is fed as the MIC, frame-aligned with the
+        # first, so the per-channel gates vote the speaker tag exactly as a live call would.
+        # The shorter file is padded with digital silence (what a gated meeting app sends).
+        if getattr(args, "from_wav_mic", None):
+            mic_input = decode_audio(args.from_wav_mic, sampling_rate=settings.SAMPLE_RATE)
+            mic_name = f"file:{Path(args.from_wav_mic).name}"
+            length = max(len(wav_input), len(mic_input))
+            wav_input = np.pad(wav_input, (0, length - len(wav_input)))
+            mic_input = np.pad(mic_input, (0, length - len(mic_input)))
     elif mic_only:
         # Practice-monologue capture: mic ONLY, mono, no monitor. Monitor resolution is
         # skipped ENTIRELY — the hard `return 2` for a missing monitor must not fire here,
@@ -1047,11 +1057,14 @@ def run_loop(args: argparse.Namespace) -> int:
         while not stop.is_set():
             if wav_input is not None:
                 chunk = wav_input[wav_cursor : wav_cursor + frame_bytes // 2]
+                mic_chunk = (mic_input[wav_cursor : wav_cursor + frame_bytes // 2]
+                             if mic_input is not None else None)
                 wav_cursor += frame_bytes // 2
                 if len(chunk) < frame_bytes // 2:
                     break
                 remote = (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
-                mic_frame = None
+                mic_frame = (None if mic_chunk is None
+                             else (np.clip(mic_chunk, -1.0, 1.0) * 32767).astype(np.int16).tobytes())
                 if pace > 0:
                     # A live call delivers audio at 1x, and the provisional cadence is a race
                     # between audio time and the GPU: unpaced, a replay outruns the decoder by
@@ -1195,10 +1208,13 @@ def run_loop(args: argparse.Namespace) -> int:
             )
         if out.wav_path:
             print(f"recording      : {out.wav_path}   <- delete after scoring (D11)")
+        # An outputs dir outside the project (a private replay scratch dir) has no relative path.
+        plain_shown = (out.plain_path.relative_to(PROJECT_ROOT)
+                       if out.plain_path.is_relative_to(PROJECT_ROOT) else out.plain_path)
         print(
             "\nscore it with:\n"
             f"  python scripts/score_transcript.py --reference scripts/inputs/test_script_pl.txt "
-            f"--hypothesis-file {out.plain_path.relative_to(PROJECT_ROOT)}"
+            f"--hypothesis-file {plain_shown}"
         )
     return 0 if status in ("ok", "interrupted") else 1
 
@@ -1221,6 +1237,9 @@ def main() -> None:
     parser.add_argument("--no-partials", dest="partials", action="store_false", default=None, help="do not write D25 provisional lines (default: PARTIAL_DECODE_ENABLED)")
     parser.add_argument("--partial-seconds", type=float, default=0.0, help="provisional decode cadence in seconds (0 = PARTIAL_DECODE_SECONDS)")
     parser.add_argument("--from-wav", help="offline: push a WAV file through the loop instead of live audio")
+    parser.add_argument("--from-wav-mic", metavar="FILE",
+                        help="with --from-wav: a second mono WAV fed as the MIC (two-stream replay: "
+                             "--from-wav = the remote/interviewer side, this = your side)")
     parser.add_argument("--pace", type=float, default=0.0, help="with --from-wav: feed at N x real time (1.0 = a real call's clock; 0 = as fast as possible). Required to exercise the D25 cadence offline")
     parser.add_argument("--no-record", action="store_true", help="do not write the audio WAV (offline scoring runs)")
     parser.add_argument("--selftest-sink", help="no-human proof: play --selftest-wav into this SINK and capture its .monitor")

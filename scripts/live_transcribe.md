@@ -123,6 +123,14 @@ partials-ON runs matched the OFF group exactly. On that segment the decode took 
 harness for the partials-on/off *invariant* only in the aggregate — **compare more than one pair**,
 or a single unlucky pair will tell you the feature broke D19 when it did not.
 
+**Two-stream replay — `--from-wav REMOTE --from-wav-mic MIC` (#2057, 2026-11-27).** A recorded call
+kept as two mono files (the other party's side and yours) replays as a LIVE call would see it: the
+second file is fed frame-aligned as the mic, so both `ChannelGate`s vote, the shared VAD segments the
+mix, the speaker tag is the dominant channel, and the WAV (if recorded) is stereo L=remote/R=mic. The
+shorter file is padded with digital silence. `scripts/replay_call.py stt` wraps this for private
+replays (outputs + logs in a scratch dir). On a recorded test call three replays gave identical
+boundaries and tags (65 lines).
+
 ## Gotchas
 
 - **`--mic auto` picks the DEFAULT input, which is often the webcam mic**, not your external USB mic.
